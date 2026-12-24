@@ -1,4 +1,7 @@
-use oaktree_testing::{Any, Server};
+use oaktree_server::config::Tls;
+use oaktree_server::{CacheConfig, CacheNode};
+use oaktree_testing::scrape::measures;
+use oaktree_testing::{Any, Server, free_address};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -329,5 +332,66 @@ fn compare(seed: u64) -> Any<()> {
         }
     }
     assert!(worked.len() >= 8, "{worked:?}");
+    Ok(())
+}
+
+#[test]
+fn a_virtual_checkout_hides_what_is_hidden_runs_programs_and_uses_a_cache() -> Any<()> {
+    let yard = Yard::open()?;
+    let first = yard.founder()?;
+    for (path, text) in [("open/a", "open\n"), ("closed/b", "closed\n")] {
+        let place = first.root.join(path);
+        fs::create_dir_all(place.parent().ok_or("no folder")?)?;
+        fs::write(place, text)?;
+    }
+    fs::copy("/usr/bin/true", first.root.join("open/run"))?;
+    publish(&first, &yard.url)?;
+    let rules = json!([{ "path": "closed", "readers": ["ana"] }]).to_string();
+    let (code, answer) = first.run_in(&first.root, &["repo", "set-path-rules", "--rules", &rules])?;
+    assert_eq!(code, 0, "{answer}");
+
+    let server = yard.server.as_ref().ok_or("closed")?;
+    let trust = server.data_dir().join("development-tls/certificate.pem");
+    let address = free_address()?;
+    let near = yard.dir.path().join("near");
+    let metrics = free_address()?;
+    let cache = yard.runtime.block_on(CacheNode::start(CacheConfig {
+        upstream_certificates: Some(trust.clone()),
+        listen: vec![address],
+        tls: Some(Tls::Development),
+        metrics_listen: Some(metrics),
+        ..CacheConfig::new(&yard.url, &near)
+    }))?;
+    let ben = Desk {
+        home: yard.dir.path().join("ben"),
+        root: yard.dir.path().join("lazy"),
+        is_virtual: true,
+    };
+    let alone = |words: &[&str]| -> Any<Value> {
+        let (code, answer) = ben.run_in(yard.dir.path(), words)?;
+        if code == 0 { Ok(answer["result"].clone()) } else { Err(format!("{words:?}: {answer}").into()) }
+    };
+    alone(&["register", "ben", &yard.url, "--trust", &trust.display().to_string()])?;
+    first.fine("collaborator set ben --role write")?;
+    let own = near.join("development-tls/certificate.pem").display().to_string();
+    alone(&["cache", &format!("https://127.0.0.1:{}", address.port()), "--trust", &own])?;
+    alone(&["clone", &format!("{}/ana/app", yard.url), "lazy", "--virtual"])?;
+
+    assert_eq!(fs::read_to_string(ben.root.join("open/a"))?, "open\n");
+    assert!(!ben.root.join("closed/b").exists());
+    assert!(fs::read(ben.root.join("closed/b")).is_err());
+    assert!(Command::new(ben.root.join("open/run")).status()?.success(), "a program could not be run");
+    let status = ben.fine("status")?;
+    assert_eq!((&status["modified"], &status["deleted"]), (&json!([]), &json!([])), "{status}");
+    fs::write(ben.root.join("open/a"), "changed\n")?;
+    ben.fine("commit -m work")?;
+    ben.fine("land")?;
+    first.fine("sync")?;
+    assert_eq!(fs::read_to_string(first.root.join("open/a"))?, "changed\n");
+    assert_eq!(fs::read_to_string(first.root.join("closed/b"))?, "closed\n");
+    let seen = yard.runtime.block_on(measures(metrics))?;
+    let held: f64 = seen.iter().filter(|(name, _)| name.contains("objects")).map(|(_, value)| value).sum();
+    assert!(held > 0.0, "nothing went through the cache: {seen:?}");
+    yard.runtime.block_on(cache.stop());
     Ok(())
 }

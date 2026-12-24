@@ -1,4 +1,7 @@
-use oaktree_client::now_ns;
+use oaktree_client::{Call, now_ns};
+use oaktree_server::config::Config;
+use oaktree_testing::provider::{CLIENT_ID, CLIENT_SECRET, Provider};
+use oaktree_testing::scrape::read_plain;
 use oaktree_testing::{Any, Server};
 use serde_json::{Value, json};
 use std::fs;
@@ -31,8 +34,12 @@ struct Said {
 
 impl Office {
     fn open() -> Any<Self> {
+        Self::open_with(|_| {})
+    }
+
+    fn open_with(adjust: impl FnOnce(&mut Config)) -> Any<Self> {
         let runtime = Runtime::new()?;
-        let server = runtime.block_on(Server::start())?;
+        let server = runtime.block_on(Server::start_with(adjust))?;
         Ok(Self {
             url: server.url.clone(),
             certificate: server.data_dir().join("development-tls/certificate.pem"),
@@ -529,6 +536,9 @@ fn files_and_events_go_through_the_command() -> Any<()> {
     let olga = other.operator("olga")?;
     let archive = office.dir.path().join("app.oak").display().to_string();
     olga.run(&["import", &archive, "--name", "copy"])?.exits(4)?;
+    let small = Office::open_with(|config| config.limits.archive_bytes = 100_000)?;
+    let refused = small.person("sam")?.run(&["import", &archive, "--name", "copy"])?;
+    assert!(refused.code != 0 && refused.err.contains("over 100000 bytes"), "{}", refused.err);
     let key = about["signing_keys"][0].to_string();
     olga.run(&["server", "trust", "--name", "first", "--public-key", &key])?.fine()?;
     olga.run(&["import", &archive, "--name", "copy"])?.fine()?;
@@ -952,5 +962,55 @@ fn work_that_was_merged_lands_and_syncs() -> Any<()> {
     ben.oak("sync")?.fine()?;
     assert_eq!((ben.read("third.txt")?, ben.read("news.txt")?), ("3\n".into(), "more\n".into()));
     assert_eq!(ben.json("status")?["waiting_to_land"], json!(0));
+    Ok(())
+}
+
+#[test]
+fn a_person_signs_in_through_their_company() -> Any<()> {
+    let runtime = Runtime::new()?;
+    let provider = runtime.block_on(Provider::start("bo@example.com"))?;
+    let office = Office::open_with(|config| config.allow_private_networks = true)?;
+    let ana = office.person("ana")?;
+    ana.oak("org create acme")?.fine()?;
+    ana.run(&[
+        "sso", "set", "--org", "acme", "--issuer", &provider.url, "--client-id", CLIENT_ID, "--client-secret",
+        CLIENT_SECRET, "--role", "write", "--session-seconds", "3600", "--domains", "[\"example.com\"]",
+    ])?
+    .fine()?;
+
+    let laptop = office.dir.path().join("laptop.home");
+    let trust = office.certificate.display().to_string();
+    let mut login = Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["login", &office.url, "--trust", &trust, "--label", "laptop", "--sso", "acme"])
+        .env("OAK_HOME", &laptop)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut lines = BufReader::new(login.stderr.take().ok_or("no output")?).lines();
+    let code = lines.next().ok_or("no code")??;
+    let code = code.strip_prefix("code: ").ok_or("no code")?;
+    let page = lines.find_map(|line| line.ok().filter(|line| line.starts_with("http"))).ok_or("no page")?;
+
+    let page = url::Url::parse(&page)?;
+    let at = page.socket_addrs(|| None)?[0];
+    let path = format!("{}?{}", page.path(), page.query().unwrap_or_default());
+    let back = url::Url::parse(&runtime.block_on(read_plain(at, &path))?)?;
+    let server = office.server.as_ref().ok_or("closed")?;
+    let browser = server.visitor(oaktree_client::Transport::Http2)?;
+    let show = |call: Call<'_>| -> Any<String> {
+        let reply = runtime.block_on(async { browser.send(call).await?.read(1 << 20).await })?;
+        Ok(String::from_utf8(reply)?)
+    };
+    let arrived = format!("{}?{}", back.path(), back.query().unwrap_or_default());
+    let asked = show(Call::get(&arrived))?;
+    assert!(asked.contains(code) && asked.contains("laptop"), "{asked}");
+    let confirm = asked.split("name=\"confirm\" value=\"").nth(1).and_then(|rest| rest.split('"').next());
+    let form = format!("confirm={}", confirm.ok_or("nothing to confirm")?);
+    show(Call::post(back.path(), "application/x-www-form-urlencoded", form.into_bytes()))?;
+    assert!(login.wait()?.success());
+
+    let said = Command::new(env!("CARGO_BIN_EXE_oak")).arg("whoami").env("OAK_HOME", &laptop).output()?;
+    let said = Said::from(&["whoami"], said)?.fine()?.out;
+    assert!(said.starts_with("bo.acme on "), "{said}");
     Ok(())
 }
