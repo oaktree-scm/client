@@ -728,3 +728,62 @@ fn the_operator_guide_uses_commands_that_exist() -> Any<()> {
     assert!(checked >= 5, "only {checked} commands were checked");
     Ok(())
 }
+
+#[test]
+fn work_that_was_merged_lands_and_syncs() -> Any<()> {
+    let office = Office::open()?;
+    let (ana, ben) = (office.person("ana")?, office.person("ben")?);
+    found(&ana)?;
+    ana.oak("collaborator set ben --role write")?.fine()?;
+    join(&ben, &[])?;
+
+    ben.oak("switch -c login")?.fine()?;
+    ben.save("login.txt", "one\n")?;
+    ben.save("login.txt", "two\n")?;
+    ben.oak("switch main")?.fine()?;
+    ben.save("menu.txt", "menu\n")?;
+    ben.oak("merge login")?.fine()?;
+    assert_eq!(ben.json("status")?["waiting_to_land"], json!(4));
+    ben.oak("land --dry-run")?.fine()?;
+    ben.oak("land")?.fine()?;
+    assert_eq!(ben.json("status")?["waiting_to_land"], json!(0));
+    ana.oak("sync")?.fine()?;
+    assert_eq!((ana.read("login.txt")?, ana.read("menu.txt")?), ("two\n".into(), "menu\n".into()));
+    let log = ana.json("log")?;
+    assert!(log.to_string().contains("edit menu.txt"), "{log}");
+
+    ben.oak("switch -c logout")?.fine()?;
+    ben.save("logout.txt", "bye\n")?;
+    ben.oak("switch main")?.fine()?;
+    ben.save("menu.txt", "ben\n")?;
+    ben.oak("merge logout")?.fine()?;
+    ana.save("menu.txt", "ana\n")?;
+    ana.save("news.txt", "news\n")?;
+    ana.oak("land")?.fine()?;
+    ben.oak("land")?.exits(3)?;
+    ben.oak("sync")?.exits(3)?;
+    assert_eq!(
+        ben.read("menu.txt")?,
+        "<<<<<<< theirs\nana\n=======\nben\n>>>>>>> mine\n"
+    );
+    ben.oak("resolve menu.txt --mine")?.fine()?;
+    ben.oak("continue")?.fine()?;
+    assert_eq!(ben.read("news.txt")?, "news\n");
+    ben.oak("land")?.fine()?;
+    ana.oak("sync")?.fine()?;
+    assert_eq!((ana.read("menu.txt")?, ana.read("logout.txt")?), ("ben\n".into(), "bye\n".into()));
+
+    ben.oak("switch -c third")?.fine()?;
+    ben.save("third.txt", "3\n")?;
+    ben.oak("switch main")?.fine()?;
+    ben.save("fourth.txt", "4\n")?;
+    ben.oak("merge third")?.fine()?;
+    ana.save("news.txt", "more\n")?;
+    ana.oak("land")?.fine()?;
+    assert!(ben.oak("propose")?.fine()?.out.contains("review 1"));
+    ana.oak("review land 1")?.fine()?;
+    ben.oak("sync")?.fine()?;
+    assert_eq!((ben.read("third.txt")?, ben.read("news.txt")?), ("3\n".into(), "more\n".into()));
+    assert_eq!(ben.json("status")?["waiting_to_land"], json!(0));
+    Ok(())
+}

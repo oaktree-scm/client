@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -652,18 +652,12 @@ impl Workspace {
         if let Some((path, follow)) = file {
             return self.summaries(&self.engine.log_for_path(&tip, path, limit, &|_| follow)?);
         }
-        let mut queue = BinaryHeap::from([(self.engine.position(&tip)?.depth, tip)]);
-        let mut seen = HashSet::from([tip]);
+        let mut walk = self.engine.newest_first(&[tip])?;
         let mut chosen = Vec::new();
         while chosen.len() < limit
-            && let Some((_, id)) = queue.pop()
+            && let Some(id) = walk.advance()?
         {
             chosen.push(id);
-            for parent in self.engine.position(&id)?.parents {
-                if seen.insert(parent) {
-                    queue.push((self.engine.position(&parent)?.depth, parent));
-                }
-            }
         }
         self.summaries(&chosen)
     }

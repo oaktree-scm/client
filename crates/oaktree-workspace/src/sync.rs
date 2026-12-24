@@ -155,24 +155,27 @@ impl Workspace {
         })
     }
 
+    fn published(&self) -> Result<Vec<ObjectId>, WorkspaceError> {
+        Ok(self.list_refs(TRACKING)?.into_iter().map(|(_, id)| id).collect())
+    }
+
     fn unlanded(&self) -> Result<Vec<ObjectId>, WorkspaceError> {
-        let Some(head) = self.current_head()? else {
-            return Ok(Vec::new());
-        };
-        let published: Vec<ObjectId> =
-            self.list_refs(TRACKING)?.into_iter().map(|(_, id)| id).collect();
-        let mut stack = Vec::new();
-        let mut next = Some(head);
-        while let Some(id) = next {
-            for tip in &published {
-                if self.derivation().is_ancestor(&id, tip)? {
-                    return Ok(stack);
-                }
-            }
-            stack.push(id);
-            next = self.derivation().position(&id)?.parents.first().copied();
+        match self.current_head()? {
+            Some(head) => Ok(self.derivation().ahead_of(&head, &self.published()?)?),
+            None => Ok(Vec::new()),
         }
-        Ok(stack)
+    }
+
+    fn is_straight(&self, stack: &[ObjectId]) -> Result<bool, WorkspaceError> {
+        let mut below = None;
+        for id in stack {
+            let parents = self.derivation().position(id)?.parents;
+            if parents.len() > 1 || below.is_some_and(|below| parents.first() != Some(&below)) {
+                return Ok(false);
+            }
+            below = Some(*id);
+        }
+        Ok(true)
     }
 
     pub fn waiting_to_land(&self) -> Result<usize, WorkspaceError> {
@@ -181,7 +184,7 @@ impl Workspace {
         {
             for branch in self.followed()? {
                 if let Some(tip) = self.get_ref(&format!("{TRACKING}{}", branch_ref(branch)))? {
-                    return Ok(self.own_stack(&head, &tip)?.len());
+                    return Ok(self.derivation().ahead_of(&head, &[tip])?.len());
                 }
             }
         }
@@ -203,7 +206,7 @@ impl Workspace {
             return Err(WorkspaceError::NotOnABranch);
         }
         let mut have = self.unlanded()?;
-        have.extend(self.list_refs(TRACKING)?.into_iter().map(|(_, id)| id));
+        have.extend(self.published()?);
         let Some(upstream) = self.upstream(remote, &have, None)? else {
             return Ok(SyncReport {
                 follows: None,
@@ -235,14 +238,19 @@ impl Workspace {
             ));
         }
         let origin = self.origin()?;
-        let stack = self.own_stack(&origin.head, &onto)?;
+        let stack = self.derivation().ahead_of(&origin.head, &[onto])?;
         let landed: HashSet<ObjectId> =
             upstream.history.landed.iter().map(|one| one.submitted_id).collect();
         let first_waiting =
             stack.iter().rposition(|id| landed.contains(id)).map_or(0, |last| last + 1);
-        let waiting = stack[first_waiting..].to_vec();
+        let is_straight = self.is_straight(&stack)?;
+        let waiting = if is_straight || first_waiting == stack.len() {
+            stack[first_waiting..].to_vec()
+        } else {
+            stack.iter().filter(|id| !landed.contains(id)).copied().collect()
+        };
         let count = waiting.len();
-        if first_waiting == 0 && self.derivation().is_ancestor(&onto, &origin.head)? {
+        if count == stack.len() && self.derivation().is_ancestor(&onto, &origin.head)? {
             return Ok(report(
                 IntegrationReport::done(IntegrationResult::AlreadyUpToDate, Some(origin.head)),
                 count,
@@ -256,14 +264,20 @@ impl Workspace {
                 0,
             ));
         }
-        let replay = Replay {
-            command: "sync",
-            stack: waiting,
-            onto,
-            origin,
-            before_tree,
+        let outcome = if is_straight {
+            let replay = Replay {
+                command: "sync",
+                stack: waiting,
+                onto,
+                origin,
+                before_tree,
+            };
+            self.replay(replay, act)?
+        } else {
+            let (branch, head) = (&upstream.branch, origin.head);
+            let message = format!("merge {} with {branch}", self.state().active_branch);
+            self.join("sync", onto, head, message, origin, act)?
         };
-        let outcome = self.replay(replay, act)?;
         Ok(report(outcome, count))
     }
 
@@ -351,13 +365,11 @@ impl Workspace {
         act: Act<'_>,
     ) -> Result<(String, Vec<ObjectId>, u64), WorkspaceError> {
         self.require_idle()?;
-        let known: Vec<ObjectId> =
-            self.list_refs(TRACKING)?.into_iter().map(|(_, id)| id).collect();
-        let (branch, stack) = match self.upstream(remote, &known, onto)? {
+        let (branch, stack) = match self.upstream(remote, &self.published()?, onto)? {
             Some(upstream) => {
                 self.take_in(&upstream, act.timestamp_ns)?;
                 let head = self.require_head()?;
-                let stack = self.own_stack(&head, &upstream.history.head)?;
+                let stack = self.derivation().ahead_of(&head, &[upstream.history.head])?;
                 (onto.map_or(upstream.branch, str::to_string), stack)
             }
             None => {
@@ -365,9 +377,7 @@ impl Workspace {
                     self.config().remote.as_ref().ok_or(WorkspaceError::NotConnected)?;
                 let branch = onto.unwrap_or(&address.default_branch).to_string();
                 self.require_head()?;
-                let mut all = self.unlanded()?;
-                all.reverse();
-                (branch, all)
+                (branch, self.unlanded()?)
             }
         };
         if stack.is_empty() {

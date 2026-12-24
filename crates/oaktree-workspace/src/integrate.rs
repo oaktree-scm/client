@@ -102,6 +102,14 @@ fn brings_in_mine(command: &str) -> bool {
     matches!(command, "sync" | "rebase")
 }
 
+fn seen_from(command: &str, conflicts: Vec<PathConflict>) -> Vec<PathConflict> {
+    if brings_in_mine(command) {
+        conflicts.into_iter().map(PathConflict::from_the_other_side).collect()
+    } else {
+        conflicts
+    }
+}
+
 impl Workspace {
     pub(crate) fn origin(&self) -> Result<Origin, WorkspaceError> {
         Ok(Origin {
@@ -253,7 +261,22 @@ impl Workspace {
         let origin = self.origin()?;
         let ours = origin.head;
         let theirs = self.resolve_revision(source)?;
-        let ours_tree = self.known_tree(ours)?;
+        let message = message
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("merge {source} into {}", self.state().active_branch));
+        self.join("merge", ours, theirs, message, origin, act)
+    }
+
+    pub(crate) fn join(
+        &mut self,
+        command: &str,
+        ours: ObjectId,
+        theirs: ObjectId,
+        message: String,
+        origin: Origin,
+        act: Act<'_>,
+    ) -> Result<IntegrationReport, WorkspaceError> {
+        let before_tree = Some(self.known_tree(origin.head)?);
         if self.derivation().is_ancestor(&theirs, &ours)? {
             return Ok(IntegrationReport::done(
                 IntegrationResult::AlreadyUpToDate,
@@ -261,15 +284,12 @@ impl Workspace {
             ));
         }
         if self.derivation().is_ancestor(&ours, &theirs)? {
-            self.finish_at("merge", theirs, &origin, Some(ours_tree), Vec::new(), act)?;
+            self.finish_at(command, theirs, &origin, before_tree, Vec::new(), act)?;
             return Ok(IntegrationReport::done(
                 IntegrationResult::FastForwarded,
                 Some(theirs),
             ));
         }
-        let message = message
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("merge {source} into {}", self.state().active_branch));
         match ThreeWayMerger::merge_changesets(self.derivation(), &ours, &theirs)? {
             MergeOutcome::Clean {
                 lca,
@@ -284,7 +304,7 @@ impl Workspace {
                     helpers: &[],
                 })?;
                 let merged = self.save_change(&changeset, None)?;
-                self.finish_at("merge", merged, &origin, Some(ours_tree), Vec::new(), act)?;
+                self.finish_at(command, merged, &origin, before_tree, Vec::new(), act)?;
                 Ok(IntegrationReport {
                     merge_base: lca,
                     ..IntegrationReport::done(IntegrationResult::Completed, Some(merged))
@@ -296,8 +316,9 @@ impl Workspace {
                 entries,
                 clean_mutations_from_ours,
             } => {
+                let conflicts = seen_from(command, conflicts);
                 let halt = Halt {
-                    command: "merge".to_string(),
+                    command: command.to_string(),
                     action: PendingAction::Merge { theirs },
                     message,
                     base: ours,
@@ -305,7 +326,7 @@ impl Workspace {
                     entries,
                     clean: clean_mutations_from_ours,
                 };
-                self.halt(halt, &origin, Some(ours_tree), act)?;
+                self.halt(halt, &origin, before_tree, act)?;
                 Ok(IntegrationReport {
                     merge_base: lca,
                     conflicts,
@@ -426,11 +447,7 @@ impl Workspace {
                 entries,
                 clean_mutations,
             } => {
-                let conflicts: Vec<PathConflict> = if brings_in_mine(replay.command) {
-                    conflicts.into_iter().map(PathConflict::from_the_other_side).collect()
-                } else {
-                    conflicts
-                };
+                let conflicts = seen_from(replay.command, conflicts);
                 let base = completed_mapping
                     .last()
                     .map_or(replay.onto, |(_, rebased)| *rebased);
