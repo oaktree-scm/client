@@ -25,7 +25,14 @@ pub struct Global {
     pub server: Option<String>,
     #[arg(long, global = true, value_name = "ORG/REPO", help = "Repository to use on the server")]
     pub repo: Option<String>,
-    #[arg(short = 'C', long, global = true, value_name = "DIR", help = "Run as if started in DIR")]
+    #[arg(
+        id = "start-in",
+        short = 'C',
+        long = "dir",
+        global = true,
+        value_name = "DIR",
+        help = "Run as if started in DIR"
+    )]
     pub dir: Option<PathBuf>,
 }
 
@@ -403,4 +410,42 @@ pub enum Command {
     Mcp,
     #[command(external_subcommand)]
     OnServer(Vec<String>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn clashes(command: &clap::Command, global: &[String], path: &str, found: &mut Vec<String>) {
+        for inner in command.get_subcommands() {
+            let path = format!("{path} {}", inner.get_name());
+            let own = inner.get_arguments().map(|arg| arg.get_id().to_string());
+            found.extend(own.filter(|id| global.contains(id)).map(|id| format!("{path}: {id}")));
+            clashes(inner, global, &path, found);
+        }
+    }
+
+    #[test]
+    fn no_command_reuses_the_name_of_a_global_option() {
+        let command = Cli::command();
+        let global: Vec<String> = command
+            .get_arguments()
+            .filter(|arg| arg.is_global_set())
+            .map(|arg| arg.get_id().to_string())
+            .collect();
+        assert_eq!(global.len(), 5);
+        let mut found = Vec::new();
+        clashes(&command, &global, "oak", &mut found);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_folder_is_not_also_the_place_to_start_in() -> Result<(), clap::Error> {
+        let given = Cli::try_parse_from(["oak", "-C", "there", "unmount", "large"])?;
+        assert_eq!(given.global.dir, Some(PathBuf::from("there")));
+        assert!(matches!(given.command, Command::Unmount { dir: Some(dir) } if dir.ends_with("large")));
+        assert!(Cli::try_parse_from(["oak", "init", "new"])?.global.dir.is_none());
+        Ok(())
+    }
 }
