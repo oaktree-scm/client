@@ -310,7 +310,7 @@ pub fn agent(session: &Session, wanted: NewAgent) -> Done<Report> {
         "write_paths": place.paths,
         "home": place.dir,
     });
-    Ok(Report::new(&result, text)?.then(format!("oak commit --helper {}", place.dir.display())))
+    Ok(Report::new(&result, text)?.then(format!("to credit its help: oak commit -m <message> --helper {}", place.dir.display())))
 }
 
 pub fn service(session: &Session, wanted: NewAgent) -> Done<Report> {

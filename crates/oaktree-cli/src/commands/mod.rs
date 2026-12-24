@@ -126,6 +126,7 @@ pub fn run(session: &Session, command: Command) -> Done<Report> {
             onto,
             reviewers,
             draft,
+            separate,
             review,
         } => {
             let wanted = online::Proposal {
@@ -134,6 +135,7 @@ pub fn run(session: &Session, command: Command) -> Done<Report> {
                 onto,
                 reviewers,
                 draft,
+                separate,
                 review,
             };
             online::propose(session, wanted)

@@ -214,24 +214,29 @@ pub fn outcome(verb: &str, report: &IntegrationReport) -> String {
     }
 }
 
-pub fn landing(report: &LandReport, branch: &str, count: usize) -> String {
-    let count = plural(count, "change");
+pub fn landing(report: &LandReport, onto: &str) -> String {
     match report {
-        LandReport::Landed { receipt } => {
-            format!("landed {count} on {branch}; now at {}", short(&receipt.landed_changeset_id))
+        LandReport::Landed { receipt } => format!(
+            "landed {} on {onto}; now at {}",
+            plural(receipt.landed_stack.len(), "change"),
+            short(&receipt.landed_changeset_id)
+        ),
+        LandReport::AlreadyLanded { changes } => {
+            format!("{} had already landed on {onto}", plural(changes.len(), "change"))
         }
-        LandReport::AlreadyLanded { .. } => format!("{count} had already landed on {branch}"),
         LandReport::Ready {
             needs_rebase,
             files_changed,
+            changes,
             ..
         } => {
             let how = if *needs_rebase { ", on top of what landed since" } else { "" };
-            format!("{count} can land on {branch}{how}: {}", plural(*files_changed, "file"))
+            let (changes, files) = (plural(*changes, "change"), plural(*files_changed, "file"));
+            format!("{changes} can land on {onto}{how}: {files}")
         }
         LandReport::Conflicted { conflicts: found, reason, .. } => {
             let reason = reason.as_deref().unwrap_or_default();
-            format!("{count} can't land on {branch} yet\n{}{reason}", conflicts(found))
+            format!("this can't land on {onto} yet\n{}{reason}", conflicts(found))
         }
     }
 }
@@ -295,7 +300,8 @@ fn write_fields(out: &mut String, depth: usize, value: &Value) {
     };
     for (name, value) in fields {
         let label = name.strip_suffix("_ns").unwrap_or(name).replace('_', " ");
-        if value.is_null() || value.as_str() == Some("") || name.ends_with("signature") {
+        let is_noise = name.ends_with("signature") || depth > 0 && name.ends_with("public_key");
+        if value.is_null() || value.as_str() == Some("") || is_noise {
             continue;
         }
         if is_plain(value) {
@@ -329,8 +335,23 @@ fn write_value(out: &mut String, depth: usize, value: &Value) {
     }
 }
 
+fn one_line(item: &Value) -> Option<String> {
+    let of = |name: &str| item.get(name).filter(|value| !value.is_null()).map(|value| plain(name, value));
+    let id = of("number").or_else(|| of("tag"))?;
+    let title = of("title").or_else(|| of("pipeline"))?;
+    let state = of("state").unwrap_or_default();
+    let by = of("author").or_else(|| of("created_by")).map(|by| format!("  ({by})")).unwrap_or_default();
+    let labels = of("labels").filter(|all| all != "none").map(|all| format!("  [{all}]")).unwrap_or_default();
+    Some(format!("{id:>5}  {state:<9} {title}{labels}{by}\n"))
+}
+
 pub fn value(value: &Value) -> String {
     let mut out = String::new();
+    if let Some(items) = value.get("items").and_then(Value::as_array).filter(|items| !items.is_empty())
+        && let Some(lines) = items.iter().map(one_line).collect::<Option<String>>()
+    {
+        return lines;
+    }
     match value.get("items").and_then(Value::as_array) {
         Some(items) if items.is_empty() => out.push_str("none\n"),
         Some(items) => write_value(&mut out, 0, &Value::Array(items.clone())),

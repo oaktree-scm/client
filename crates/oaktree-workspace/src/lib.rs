@@ -27,11 +27,11 @@ pub enum WorkspaceError {
         path: String,
         source: std::io::Error,
     },
-    #[error("storage error: {0}")]
+    #[error(transparent)]
     Storage(#[from] oaktree_storage::StorageError),
-    #[error("derive error: {0}")]
+    #[error(transparent)]
     Derive(#[from] oaktree_derive::DeriveError),
-    #[error("merge error: {0}")]
+    #[error(transparent)]
     Merge(#[from] oaktree_merge::MergeError),
     #[error("core error: {0}")]
     Core(#[from] oaktree_core::CoreError),

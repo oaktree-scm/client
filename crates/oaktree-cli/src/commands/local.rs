@@ -77,7 +77,7 @@ pub fn status(session: &Session) -> Done<Report> {
     })
 }
 
-fn project_file_problem(root: &Path) -> Option<String> {
+pub fn project_file_problem(root: &Path) -> Option<String> {
     let text = std::fs::read_to_string(root.join(PROJECT_FILE)).ok()?;
     ProjectFile::parse(&text).err().map(|error| error.to_string())
 }

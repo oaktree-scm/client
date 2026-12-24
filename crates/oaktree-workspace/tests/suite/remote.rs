@@ -235,7 +235,7 @@ fn work_that_landed_elsewhere_is_not_replayed() -> TestResult {
     there.ws.land(&there.remote, None, ana.act())?;
 
     let mine = ana.commit(&mut here, "src/lib.rs", "mine\n")?;
-    let (_, changes, _) = here.ws.share(&here.remote, ana.act())?;
+    let (_, changes, _) = here.ws.share(&here.remote, None, ana.act())?;
     assert_eq!(changes, [mine]);
     let input = json!({ "org": "ana", "repo": "app", "branch": "main", "changes": changes });
     office.ask(&ana, "change.land", input)?;

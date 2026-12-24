@@ -103,18 +103,19 @@ impl Workspace {
         Ok((workspace, report))
     }
 
+    fn followed(&self) -> Result<impl Iterator<Item = &str>, WorkspaceError> {
+        let address = self.config().remote.as_ref().ok_or(WorkspaceError::NotConnected)?;
+        let (own, usual) = (short(&self.state().active_branch), address.default_branch.as_str());
+        Ok(std::iter::once(own).chain((own != usual).then_some(usual)))
+    }
+
     fn upstream(
         &self,
         remote: &Remote,
         have: &[ObjectId],
+        onto: Option<&str>,
     ) -> Result<Option<Upstream>, WorkspaceError> {
-        let address = self.config().remote.as_ref().ok_or(WorkspaceError::NotConnected)?;
-        let own = short(&self.state().active_branch);
-        let mut candidates = vec![own];
-        if own != address.default_branch {
-            candidates.push(&address.default_branch);
-        }
-        for branch in candidates {
+        for branch in onto.into_iter().chain(self.followed()?) {
             let found = remote.history(&format!("heads/{branch}"), have, HISTORY_AT_ONCE)?;
             if let Some(history) = found {
                 return Ok(Some(Upstream {
@@ -175,6 +176,15 @@ impl Workspace {
     }
 
     pub fn waiting_to_land(&self) -> Result<usize, WorkspaceError> {
+        if self.config().remote.is_some()
+            && let Some(head) = self.current_head()?
+        {
+            for branch in self.followed()? {
+                if let Some(tip) = self.get_ref(&format!("{TRACKING}{}", branch_ref(branch)))? {
+                    return Ok(self.own_stack(&head, &tip)?.len());
+                }
+            }
+        }
         Ok(self.unlanded()?.len())
     }
 
@@ -194,7 +204,7 @@ impl Workspace {
         }
         let mut have = self.unlanded()?;
         have.extend(self.list_refs(TRACKING)?.into_iter().map(|(_, id)| id));
-        let Some(upstream) = self.upstream(remote, &have)? else {
+        let Some(upstream) = self.upstream(remote, &have, None)? else {
             return Ok(SyncReport {
                 follows: None,
                 remote_head: None,
@@ -337,21 +347,23 @@ impl Workspace {
     pub fn share(
         &mut self,
         remote: &Remote,
+        onto: Option<&str>,
         act: Act<'_>,
     ) -> Result<(String, Vec<ObjectId>, u64), WorkspaceError> {
         self.require_idle()?;
         let known: Vec<ObjectId> =
             self.list_refs(TRACKING)?.into_iter().map(|(_, id)| id).collect();
-        let (branch, stack) = match self.upstream(remote, &known)? {
+        let (branch, stack) = match self.upstream(remote, &known, onto)? {
             Some(upstream) => {
                 self.take_in(&upstream, act.timestamp_ns)?;
                 let head = self.require_head()?;
-                (upstream.branch, self.own_stack(&head, &upstream.history.head)?)
+                let stack = self.own_stack(&head, &upstream.history.head)?;
+                (onto.map_or(upstream.branch, str::to_string), stack)
             }
             None => {
                 let address =
                     self.config().remote.as_ref().ok_or(WorkspaceError::NotConnected)?;
-                let branch = address.default_branch.clone();
+                let branch = onto.unwrap_or(&address.default_branch).to_string();
                 self.require_head()?;
                 let mut all = self.unlanded()?;
                 all.reverse();
@@ -375,8 +387,11 @@ impl Workspace {
         onto: Option<&str>,
         act: Act<'_>,
     ) -> Result<LandedLocally, WorkspaceError> {
-        let (follows, changes, uploaded_objects) = self.share(remote, act)?;
-        let branch = onto.unwrap_or(&follows).to_string();
+        let (branch, changes, uploaded_objects) = self.share(remote, onto, act)?;
+        let own = short(&self.state().active_branch);
+        let is_followed = branch == own
+            || self.get_ref(&format!("{TRACKING}{}", branch_ref(own)))?.is_none()
+                && self.followed()?.any(|name| name == branch);
         let input = json!({ "branch": branch, "changes": changes });
         let mut landed = LandedLocally {
             branch: branch.clone(),
@@ -389,7 +404,7 @@ impl Workspace {
             landed.report,
             LandReport::Landed { .. } | LandReport::AlreadyLanded { .. }
         );
-        if is_there && branch == follows && !act.dry_run {
+        if is_there && is_followed && !act.dry_run {
             match self.sync(remote, act) {
                 Ok(report) => landed.updated_files = report.outcome.is_clean(),
                 Err(WorkspaceError::LocalChanges(_)) => {}

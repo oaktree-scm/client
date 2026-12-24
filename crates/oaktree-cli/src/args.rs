@@ -328,6 +328,8 @@ pub enum Command {
         reviewers: Vec<String>,
         #[arg(long, help = "Nobody can land it until it is marked as ready")]
         draft: bool,
+        #[arg(long, conflicts_with = "review", help = "Open it even if one of your reviews has some of these changes")]
+        separate: bool,
         #[arg(long, value_name = "NUMBER", conflicts_with = "draft", help = "Upload a new version of this review")]
         review: Option<u64>,
     },

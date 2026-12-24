@@ -243,6 +243,9 @@ pub fn help(entry: &Entry) -> String {
             let _ = writeln!(out, "{margin}      {note}");
         }
     }
+    if fields(&schema).any(|(_, field)| target(&schema, field).get("items").is_some()) {
+        out.push_str("\n'none' stands for an empty list.\n");
+    }
     out.push_str("\nAlso: --<name>-file <path> reads that value from a file ('-' is standard input),\n");
     if !fields(&schema).any(|(name, _)| name == "input") {
         out.push_str("--input <json> gives everything at once, ");
@@ -388,12 +391,16 @@ fn add_place(session: &Session, entry: &Entry, input: &mut Map<String, Value>) -
         return Ok(());
     }
     let place = session.place()?;
+    let wants_repo = entry.spec.path_parameters().any(|name| name == "repo");
     for name in wanted {
         let held = if name == "org" { &place.org } else { &place.repo };
         match held {
             Some(value) => input.insert(name.to_string(), Value::String(value.clone())),
-            None if name == "org" => return usage("say which organization with --org"),
-            None => return usage("say which repository with --repo <org>/<repo>"),
+            None if wants_repo => {
+                return Err(CliError::Usage("say which repository with --repo <org>/<repo>".to_string())
+                    .advise("oak connect <org>/<repo>, to use this workspace's"));
+            }
+            None => return usage("say which organization with --org"),
         };
     }
     Ok(())
@@ -460,7 +467,7 @@ pub fn call(session: &Session, entry: &Entry, mut input: Map<String, Value>) -> 
     let options = Options {
         dry_run: session.global.dry_run,
     };
-    let answer = session.wait(client.call(entry.spec.name, Value::Object(input), &options))?;
+    let answer = session.wait(client.call(entry.spec.name, Value::Object(input.clone()), &options))?;
     let mut shown = shown(entry.spec.name, &answer)?;
     if options.dry_run && !entry.spec.reads() {
         shown.insert_str(0, "dry run, nothing changed:\n");
@@ -473,27 +480,54 @@ pub fn call(session: &Session, entry: &Entry, mut input: Map<String, Value>) -> 
     };
     Ok(match next {
         Some(next) => report.then(format!("add --after {next} for more")),
-        None => next_steps(entry.spec.name, report),
+        None => next_steps(session, entry.spec.name, &input, report),
     })
 }
 
-fn next_steps(name: &str, report: Report) -> Report {
+fn unknown_checks(session: &Session, input: &Map<String, Value>, report: Report) -> Report {
+    let wanted = report.result.pointer("/policy/required_checks").and_then(Value::as_array);
+    let Some(wanted) = wanted.filter(|wanted| !wanted.is_empty()) else {
+        return report;
+    };
+    let ask = json!({ "org": input.get("org"), "repo": input.get("repo") });
+    let shown = session.default_server().and_then(|server| {
+        let client = session.client(&server)?;
+        session.wait(client.call("pipeline.show", ask, &Options::default()))
+    });
+    let known = shown.unwrap_or_default();
+    let missing: Vec<&str> = wanted
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|name| known.pointer("/pipelines").and_then(|all| all.get(name)).is_none())
+        .collect();
+    if missing.is_empty() {
+        return report;
+    }
+    let text = format!(
+        "{}\nthe default branch has no pipeline called {}; without one, this check can never pass",
+        report.text.trim_end(),
+        missing.join(", ")
+    );
+    Report { text, ..report }.then("oak guide pipelines")
+}
+
+fn next_steps(session: &Session, name: &str, input: &Map<String, Value>, report: Report) -> Report {
     let of = |field: &str| report.result.pointer(field).cloned().unwrap_or_default();
     if let Ok(landing) = serde_json::from_value::<LandReport>(report.result.clone()) {
-        let (branch, count) = match &landing {
-            LandReport::Landed { receipt } => (receipt.target_ref.clone(), receipt.landed_stack.len()),
-            LandReport::AlreadyLanded { changes } => ("the branch".to_string(), changes.len()),
-            _ => ("the branch".to_string(), 1),
+        let onto = match &landing {
+            LandReport::Landed { receipt } => text::branch(&receipt.target_ref),
+            _ => "its branch",
         };
         let is_stuck = matches!(landing, LandReport::Conflicted { .. });
         let report = Report {
-            text: text::landing(&landing, text::branch(&branch), count),
+            text: text::landing(&landing, onto),
             exit: if is_stuck { Exit::NeedsAction } else { Exit::Fine },
             ..report
         };
         return report.then("oak sync");
     }
     match name {
+        "repo.set_policy" => unknown_checks(session, input, report),
         "review.get" if of("/review/state") == "open" => {
             let number = of("/review/number");
             let newest = of("/review/iterations")

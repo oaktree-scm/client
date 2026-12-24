@@ -379,6 +379,17 @@ fn wrong_usage_is_explained_and_never_ignored() -> Any<()> {
     ana.write("oak.toml", "[pipelines.check]\nruns = 1\n")?;
     let warned = ana.oak("commit -m pipelines")?.fine()?.out;
     assert!(warned.contains("no pipeline can run: ") && warned.contains("oak guide pipelines"), "{warned}");
+    let set = |rules: &str| ana.oak(&format!("repo set-policy {rules}"));
+    assert!(set("--required-checks chekc")?.fine()?.out.contains("no pipeline called chekc"));
+    assert_eq!(ana.json("repo set-policy --required-checks none")?["policy"]["required_checks"], json!([]));
+    set("--approvals-needed 1")?.fine()?;
+    ana.oak("switch -c topic")?.fine()?;
+    let refused = ana.oak("land")?.exits(4)?.err;
+    assert!(refused.contains("'main' need 1 approval") && refused.contains("oak land --onto topic"), "{refused}");
+    let proposed = ana.oak("propose")?.fine()?.out;
+    assert!(proposed.contains("no pipeline can run: "), "{proposed}");
+    assert!(ana.oak("propose")?.exits(3)?.err.contains("propose --review 1"));
+    assert!(ana.oak("review list")?.fine()?.out.contains("1  open      pipelines  (ana)"));
     let missing = ana.run(&["connect", &format!("{}/nobody/app", office.url), "--create"])?.exits(5)?.err;
     assert!(missing.contains("next: oak org create nobody"), "{missing}");
     let ben = office.person("ben")?;
@@ -627,6 +638,8 @@ fn tags_branches_and_undo_say_what_the_server_has() -> Any<()> {
     ana.oak("land --onto side")?.fine()?;
     ana.oak("sync")?.fine()?;
     assert_eq!(ana.json("status")?["waiting_to_land"], json!(0));
+    assert!(ana.oak("propose --onto main --dry-run")?.fine()?.out.contains("review 1 'edit side.txt'"));
+    ana.oak("land --onto main --dry-run")?.fine()?;
     ana.oak("tag v2 --share")?.fine()?;
     ben.oak("switch side")?.fine()?;
     assert_eq!(ben.read("side.txt")?, "one\n");
@@ -638,6 +651,13 @@ fn tags_branches_and_undo_say_what_the_server_has() -> Any<()> {
     assert!(!ana.desk.join("side.txt").exists());
 
     ana.save("main.txt", "m\n")?;
+    let offline = Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["status"])
+        .current_dir(&ana.desk)
+        .env("OAK_HOME", office.dir.path().join("nobody"))
+        .output()?;
+    let offline = String::from_utf8(offline.stdout)?;
+    assert!(offline.contains("1 change waiting to land"), "{offline}");
     let undone = ana.oak("undo")?.fine()?.out;
     assert!(!undone.contains("server"), "{undone}");
     ana.oak("redo")?.fine()?;

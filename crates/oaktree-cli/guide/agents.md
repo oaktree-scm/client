@@ -22,4 +22,5 @@ oak service-account remove svc.acme.deploy --org acme
 
 - An agent's approval of a review doesn't count, unless the organization decides that it does.
 - `oak mcp` serves every command to an agent over standard input and output.
-- `oak token list` shows what is out there and `oak token revoke` ends one at once.
+- `oak token list` shows the agents that work in your name and `oak token revoke` ends one at once.
+  Lasting accounts are in `oak member list`.

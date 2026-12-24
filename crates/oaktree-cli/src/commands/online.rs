@@ -1,15 +1,16 @@
 use super::integrated;
+use super::local::project_file_problem;
 use super::mounting::prepare;
 use crate::error::{CliError, Done, usage};
 use crate::output::{Exit, Report, print_line, printable};
-use crate::session::{Session, Who};
+use crate::session::{Desk, Session, Who};
 use crate::text;
 use oaktree_client::{Call, Client, Options, now_ns};
 use oaktree_core::RepoPath;
 use oaktree_platform::landing::LandReport;
 use oaktree_platform::repos::Repo;
 use oaktree_platform::reviews::Review;
-use oaktree_workspace::{RemoteAddress, Workspace, WorkspaceConfig};
+use oaktree_workspace::{RemoteAddress, Workspace, WorkspaceConfig, WorkspaceError};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -197,13 +198,33 @@ fn must_sign(session: &Session, server: &str, who: Option<&Who>) -> Done<()> {
     }
 }
 
+fn advise_landing(desk: &Desk, onto: Option<&str>, error: CliError) -> CliError {
+    let nothing = matches!(error, CliError::Workspace(WorkspaceError::NothingToLand(_)));
+    if nothing && desk.ws.status().is_ok_and(|status| !status.is_clean()) {
+        return error.advise("oak commit -m <message>");
+    }
+    let own = text::branch(&desk.ws.state().active_branch);
+    let usual = desk.ws.config().remote.as_ref().map(|remote| remote.default_branch.as_str());
+    let refused = error.status() == Some(403);
+    if refused && onto.is_none() && usual != Some(own) {
+        let there = desk.ws.get_ref(&format!("remote/heads/{own}")).ok().flatten();
+        if there.is_none() {
+            return error.advise(format!("to put this branch on the server instead: oak land --onto {own}"));
+        }
+    }
+    error
+}
+
 pub fn land(session: &Session, onto: Option<String>) -> Done<Report> {
     let mut desk = session.desk()?;
     let remote = desk.connected()?;
     must_sign(session, remote.client().address(), desk.who.as_ref())?;
     let (ws, act) = desk.split();
-    let landed = ws.land(&remote, onto.as_deref(), act)?;
-    let shown = text::landing(&landed.report, text::branch(&landed.branch), landed.changes.len());
+    let landed = match ws.land(&remote, onto.as_deref(), act) {
+        Ok(landed) => landed,
+        Err(error) => return Err(advise_landing(&desk, onto.as_deref(), error.into())),
+    };
+    let shown = text::landing(&landed.report, text::branch(&landed.branch));
     let report = Report::new(&landed, shown)?;
     let report = match &landed.report {
         LandReport::Landed { .. } if !landed.updated_files => report.then("oak sync"),
@@ -219,6 +240,7 @@ pub struct Proposal {
     pub onto: Option<String>,
     pub reviewers: Vec<String>,
     pub draft: bool,
+    pub separate: bool,
     pub review: Option<u64>,
 }
 
@@ -227,7 +249,7 @@ pub fn propose(session: &Session, wanted: Proposal) -> Done<Report> {
     let remote = desk.connected()?;
     must_sign(session, remote.client().address(), desk.who.as_ref())?;
     let (ws, act) = desk.split();
-    let (follows, changes, _) = ws.share(&remote, act)?;
+    let (branch, changes, _) = ws.share(&remote, wanted.onto.as_deref(), act)?;
     let message = match changes.last() {
         Some(last) => ws.cas().get_changeset(last)?.message,
         None => String::new(),
@@ -253,8 +275,9 @@ pub fn propose(session: &Session, wanted: Proposal) -> Done<Report> {
             let (subject, rest) = message.split_once('\n').unwrap_or((&message, ""));
             put("title", Some(json!(wanted.title.as_deref().unwrap_or(subject))));
             put("description", Some(json!(wanted.description.as_deref().unwrap_or(rest.trim()))));
-            put("branch", Some(json!(wanted.onto.as_deref().unwrap_or(&follows))));
+            put("branch", Some(json!(branch)));
             put("draft", Some(json!(wanted.draft)));
+            put("separate", Some(json!(wanted.separate)));
             "review.create"
         }
     };
@@ -263,7 +286,12 @@ pub fn propose(session: &Session, wanted: Proposal) -> Done<Report> {
     let version = review.iterations.len();
     let text = format!("review {} '{}', version {version}", review.number, review.title);
     let number = review.number;
-    let report = Report::new(&review, text)?
+    let mut report = Report::new(&review, text)?;
+    if let Some(problem) = project_file_problem(desk.ws.root()) {
+        report.text = format!("{}\nno pipeline can run: {problem}", report.text);
+        report = report.then("oak guide pipelines");
+    }
+    let report = report
         .then(format!("oak review get {number}"))
         .then(format!("oak propose --review {number}"));
     Ok(desk.finish(session, report))

@@ -13,6 +13,10 @@ oak repo get
 - `--required-checks` names pipelines. They have to pass before landing with
   `--checks-before-landing`, and otherwise run right after it.
 - `--fenced-paths` are never merged automatically and need a person's approval.
+- Nobody's approval counts for changes they wrote part of, or that their own agent made. Someone else
+  has to approve, so a team of two can't land a branch both worked on while an approval is needed.
+  `oak review get` says for each approval whether it counts.
+- `none` empties a list: `--required-checks none`.
 - With a rule that needs approval, `oak land` is refused: use `oak propose`, and land the review.
 
 ```sh
