@@ -1,0 +1,34 @@
+[package]
+name = "oaktree-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+futures-util = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+oaktree-auth = { path = "../oaktree-auth" }
+oaktree-core = { path = "../oaktree-core" }
+oaktree-crypto = { path = "../oaktree-crypto" }
+oaktree-derive = { path = "../oaktree-derive" }
+oaktree-platform = { path = "../oaktree-platform" }
+oaktree-protocol = { path = "../oaktree-protocol" }
+oaktree-storage = { path = "../oaktree-storage" }
+quinn = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+url = { workspace = true }

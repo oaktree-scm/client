@@ -1,0 +1,564 @@
+use oaktree_client::now_ns;
+use oaktree_testing::{Any, Server};
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use tokio::runtime::Runtime;
+
+struct Office {
+    runtime: Runtime,
+    server: Option<Server>,
+    url: String,
+    certificate: PathBuf,
+    dir: tempfile::TempDir,
+}
+
+struct Person<'a> {
+    name: String,
+    office: &'a Office,
+    home: PathBuf,
+    desk: PathBuf,
+}
+
+struct Said {
+    line: String,
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl Office {
+    fn open() -> Any<Self> {
+        let runtime = Runtime::new()?;
+        let server = runtime.block_on(Server::start())?;
+        Ok(Self {
+            url: server.url.clone(),
+            certificate: server.data_dir().join("development-tls/certificate.pem"),
+            server: Some(server),
+            runtime,
+            dir: tempfile::tempdir()?,
+        })
+    }
+
+    fn person(&self, name: &str) -> Any<Person<'_>> {
+        self.register(name, &[])
+    }
+
+    fn operator(&self, name: &str) -> Any<Person<'_>> {
+        let server = self.server.as_ref().ok_or("closed")?;
+        let code = fs::read_to_string(server.data_dir().join("operator.code"))?;
+        self.register(name, &["--code", code.trim()])
+    }
+
+    fn register(&self, name: &str, more: &[&str]) -> Any<Person<'_>> {
+        let person = Person {
+            name: name.to_string(),
+            office: self,
+            home: self.dir.path().join(format!("{name}.home")),
+            desk: self.dir.path().join(name),
+        };
+        fs::create_dir_all(&person.desk)?;
+        let trust = self.certificate.display().to_string();
+        let words = ["register", name, &self.url, "--trust", &trust];
+        person.run(&[&words, more].concat())?.fine()?;
+        Ok(person)
+    }
+}
+
+impl Drop for Office {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            self.runtime.block_on(server.node.stop());
+        }
+    }
+}
+
+impl Person<'_> {
+    fn command(&self, folder: &Path, words: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oak"));
+        command
+            .args(words)
+            .current_dir(folder)
+            .env("OAK_HOME", &self.home)
+            .env_remove("OAK_SERVER")
+            .env_remove("OAK_TOKEN")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run_in(&self, folder: &Path, words: &[&str]) -> Any<Said> {
+        Said::from(words, self.command(folder, words).output()?)
+    }
+
+    fn run(&self, words: &[&str]) -> Any<Said> {
+        self.run_in(&self.desk, words)
+    }
+
+    fn oak(&self, line: &str) -> Any<Said> {
+        let words: Vec<&str> = line.split(' ').collect();
+        self.run(&words)
+    }
+
+    fn json(&self, line: &str) -> Any<Value> {
+        let said = self.oak(&format!("{line} --json"))?.fine()?;
+        let answer: Value = serde_json::from_str(&said.out)?;
+        assert_eq!(answer["ok"], json!(true), "{line}");
+        Ok(answer["result"].clone())
+    }
+
+    fn write(&self, file: &str, text: &str) -> Any<()> {
+        let path = self.desk.join(file);
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        Ok(fs::write(path, text)?)
+    }
+
+    fn read(&self, file: &str) -> Any<String> {
+        Ok(fs::read_to_string(self.desk.join(file))?)
+    }
+
+    fn save(&self, file: &str, text: &str) -> Any<()> {
+        self.write(file, text)?;
+        self.run(&["commit", "-m", &format!("edit {file}")])?.fine()?;
+        Ok(())
+    }
+}
+
+impl Said {
+    fn from(words: &[&str], output: Output) -> Any<Self> {
+        Ok(Self {
+            line: words.join(" "),
+            code: output.status.code().ok_or("killed")?,
+            out: String::from_utf8(output.stdout)?,
+            err: String::from_utf8(output.stderr)?,
+        })
+    }
+
+    fn exits(self, code: i32) -> Any<Self> {
+        if self.code == code {
+            return Ok(self);
+        }
+        let Self { line, code, out, err } = self;
+        Err(format!("oak {line}: exit {code}\n{out}\n{err}").into())
+    }
+
+    fn fine(self) -> Any<Self> {
+        self.exits(0)
+    }
+}
+
+const SHARED: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+
+fn found(ana: &Person<'_>) -> Any<()> {
+    ana.write("shared.txt", SHARED)?;
+    ana.write("src/lib.rs", "pub fn one() {}\n")?;
+    ana.oak("init")?.fine()?;
+    ana.oak("commit -m start")?.fine()?;
+    ana.run(&["connect", &format!("{}/ana/app", ana.office.url), "--create"])?.fine()?;
+    ana.oak("land")?.fine()?;
+    Ok(())
+}
+
+fn join(ben: &Person<'_>, more: &[&str]) -> Any<()> {
+    fs::remove_dir(&ben.desk)?;
+    let into = ben.desk.display().to_string();
+    let address = format!("{}/ana/app", ben.office.url);
+    let words = ["clone", &address, &into];
+    ben.run_in(ben.office.dir.path(), &[&words, more].concat())?.fine()?;
+    Ok(())
+}
+
+impl Drop for Person<'_> {
+    fn drop(&mut self) {
+        if self.desk.with_file_name(format!(".{}.oak", self.name)).exists() {
+            let _done = Command::new("fusermount3").args(["-uz", "--"]).arg(&self.desk).output();
+        }
+    }
+}
+
+#[test]
+fn two_people_work_together_from_the_command_line() -> Any<()> {
+    work_together(&[])
+}
+
+#[test]
+fn a_virtual_checkout_works_the_same_way() -> Any<()> {
+    work_together(&["--virtual"])
+}
+
+fn work_together(how: &[&str]) -> Any<()> {
+    let office = Office::open()?;
+    let (ana, ben) = (office.person("ana")?, office.person("ben")?);
+    found(&ana)?;
+    let hidden = ben.run(&["clone", &format!("{}/ana/app", office.url)])?.exits(5)?;
+    assert!(!hidden.err.contains("permission"));
+    ana.oak("collaborator set ben --role write")?.fine()?;
+    join(&ben, how)?;
+    assert_eq!(ben.read("shared.txt")?, SHARED);
+
+    ben.save("shared.txt", &SHARED.replace("one", "ONE"))?;
+    ben.save("notes.txt", "from ben\n")?;
+    ben.save("src/lib.rs", "pub fn one() {}\npub fn two() {}\n")?;
+    assert_eq!(ben.json("status")?["waiting_to_land"], json!(3));
+    assert!(ben.oak("land")?.fine()?.out.contains("landed 3 changes on main"));
+
+    ana.save("shared.txt", &SHARED.replace("seven", "SEVEN"))?;
+    ana.oak("sync")?.fine()?;
+    assert_eq!(ana.read("shared.txt")?, SHARED.replace("one", "ONE").replace("seven", "SEVEN"));
+    ana.oak("land")?.fine()?;
+
+    ana.save("shared.txt", "ana wins\n")?;
+    ana.oak("land")?.fine()?;
+    ben.save("shared.txt", "ben wins\n")?;
+    let refused = ben.oak("land --json")?.exits(3)?;
+    let answer: Value = serde_json::from_str(&refused.out)?;
+    assert_eq!(answer["ok"], json!(false));
+    assert_eq!(answer["next"], json!(["oak sync"]));
+    ben.oak("sync")?.exits(3)?;
+    assert_eq!(
+        ben.read("shared.txt")?,
+        "<<<<<<< theirs\nana wins\n=======\nben wins\n>>>>>>> mine\n"
+    );
+    assert!(ben.oak("resolve")?.fine()?.out.contains("shared.txt"));
+    ben.oak("resolve shared.txt")?.exits(3)?;
+    ben.oak("continue")?.exits(3)?;
+    ben.oak("resolve shared.txt --mine")?.fine()?;
+    ben.oak("continue")?.fine()?;
+    ben.oak("land")?.fine()?;
+    ana.oak("sync")?.fine()?;
+    assert_eq!(ana.read("shared.txt")?, "ben wins\n");
+
+    ana.run(&["commit", "-m", "nothing"])?.exits(1)?;
+    ana.write("feature.txt", "new\n")?;
+    ana.run(&["commit", "-m", "add a feature\n\nbecause it helps"])?.fine()?;
+    ana.oak("propose --reviewer ben --dry-run")?.fine()?;
+    assert_eq!(ana.json("review list")?["items"], json!([]));
+    let review = ana.json("propose --reviewer ben")?;
+    assert_eq!((&review["title"], &review["description"]), (&json!("add a feature"), &json!("because it helps")));
+    ana.write("feature.txt", "newer\n")?;
+    ana.oak("commit -m better")?.fine()?;
+    ana.oak("propose --review 1")?.fine()?;
+    let detail = ben.json("review get 1")?;
+    let newest = detail["review"]["iterations"][1]["changes"][1].as_str().ok_or("no change")?.to_string();
+    ben.oak(&format!("review verdict 1 approve {newest}"))?.fine()?;
+    ben.oak("review land 1")?.fine()?;
+    ana.oak("sync")?.fine()?;
+    assert_eq!(ana.json("status")?["waiting_to_land"], json!(0));
+    let log = ana.json("log --path feature.txt")?;
+    assert_eq!(log.as_array().map(Vec::len), Some(2));
+    let blame = ana.oak("blame shared.txt")?.fine()?.out;
+    assert!(blame.contains("ben") && blame.contains("ben wins"));
+    Ok(())
+}
+
+#[test]
+fn everyday_local_commands_work_without_a_server() -> Any<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let root = dir.path().join("work");
+    fs::create_dir_all(root.join("deep/er"))?;
+    let run_in = |folder: &Path, words: &[&str]| -> Any<Said> {
+        let output = Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(words)
+            .current_dir(folder)
+            .env("OAK_HOME", &home)
+            .env("USER", "olga")
+            .stdin(Stdio::null())
+            .output()?;
+        Said::from(words, output)
+    };
+    let oak = |line: &str| run_in(&root, &line.split(' ').collect::<Vec<_>>());
+    let write = |file: &str, text: &str| fs::write(root.join(file), text);
+    let read = |file: &str| fs::read_to_string(root.join(file));
+
+    oak("status")?.exits(5)?;
+    oak("init --dry-run")?.fine()?;
+    assert!(!root.join(".oak").exists());
+    oak("init")?.fine()?;
+    write("a", "1\n")?;
+    write("deep/b", "b\n")?;
+    oak("commit -m one --dry-run")?.fine()?;
+    assert!(oak("status")?.fine()?.out.contains("no commits yet"));
+    oak("commit -m one")?.fine()?;
+
+    write("a", "2\n")?;
+    write("deep/b", "bb\n")?;
+    run_in(&root.join("deep"), &["commit", "-m", "two", "b"])?.fine()?;
+    assert_eq!(oak("diff --names")?.fine()?.out, "modified   a\n");
+    assert!(oak("diff")?.fine()?.out.contains("-1\n+2\n"));
+    run_in(&root.join("deep/er"), &["restore", "../../a"])?.fine()?;
+    assert_eq!(read("a")?, "1\n");
+    oak("undo")?.fine()?;
+    assert_eq!(read("a")?, "2\n");
+    oak("redo")?.fine()?;
+    run_in(&root, &["restore", "../outside"])?.exits(2)?;
+
+    write("a", "stashed\n")?;
+    oak("stash")?.fine()?;
+    assert_eq!(read("a")?, "1\n");
+    oak("stash apply")?.fine()?;
+    assert_eq!(read("a")?, "stashed\n");
+    oak("switch elsewhere")?.exits(5)?;
+    oak("commit -m three")?.fine()?;
+
+    oak("switch -c side")?.fine()?;
+    write("side", "s\n")?;
+    oak("commit -m side")?.fine()?;
+    oak("switch main")?.fine()?;
+    oak("tag v1 --at side")?.fine()?;
+    oak("cherry-pick v1")?.fine()?;
+    assert_eq!(read("side")?, "s\n");
+    oak("revert HEAD")?.fine()?;
+    assert!(!root.join("side").exists());
+    oak("merge side")?.fine()?;
+    oak("branch side --delete")?.fine()?;
+    assert_eq!(oak("show HEAD --file deep/b")?.fine()?.out, "bb\n");
+    assert!(oak("search bb")?.fine()?.out.starts_with("deep/b:1:1: bb"));
+
+    for number in 0..12 {
+        write("count", &format!("{number}\n"))?;
+        oak(&format!("commit -m count-{number}"))?.fine()?;
+    }
+    oak("bisect bad")?.fine()?;
+    oak("bisect good v1")?.fine()?;
+    let script = "test $(cat count 2>/dev/null || echo 0) -lt 7";
+    let said = run_in(&root, &["bisect", "run", "sh", "-c", script])?.fine()?;
+    let culprit = said.out.split(' ').next().unwrap_or_default().to_string();
+    assert!(oak(&format!("show {culprit}"))?.fine()?.out.contains("count-7"), "{}", said.out);
+    oak("bisect reset")?.fine()?;
+    assert!(oak("status")?.fine()?.out.contains("on main"));
+    oak("fsck")?.fine()?;
+    oak("sync")?.exits(3)?;
+    oak("guide --install")?.fine()?;
+    write("AGENTS.md", &format!("# Mine\n{}\nafter\n", read("AGENTS.md")?))?;
+    oak("guide --install")?.fine()?;
+    let guide = read("AGENTS.md")?;
+    assert!(guide.starts_with("# Mine\n") && guide.ends_with("after\n"));
+    assert_eq!(guide.matches("Working with Oak").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn wrong_usage_is_explained_and_never_ignored() -> Any<()> {
+    let office = Office::open()?;
+    let ana = office.person("ana")?;
+    found(&ana)?;
+    assert!(ana.oak("comit")?.exits(2)?.err.contains("oak commit"));
+    assert!(ana.oak("push")?.exits(2)?.err.contains("oak land"));
+    assert!(ana.oak("issue open x")?.exits(2)?.err.contains("oak issue create"));
+    assert!(ana.oak("issue create --titel x")?.exits(2)?.err.contains("--title"));
+    assert!(ana.oak("issue get")?.exits(2)?.err.contains("--number"));
+    ana.oak("issue get 99")?.exits(5)?;
+    ana.oak("logout --dry-run")?.exits(2)?;
+    ana.oak("--help")?.fine()?;
+    ana.oak("issue create --help")?.fine()?;
+    ana.oak("--version")?.fine()?;
+    let failed = ana.oak("--json commit")?.exits(2)?;
+    let answer: Value = serde_json::from_str(&failed.out)?;
+    assert_eq!(answer["error"]["kind"], json!("invalid"));
+
+    ana.write("body.md", "@ana has \u{1b}[31mthoughts\n")?;
+    ana.oak("issue create Bug --body-file body.md")?.exits(2)?;
+    ana.write("body.md", "@ana has thoughts\n")?;
+    let made = ana.json("issue create Bug --body-file body.md --dry-run")?;
+    assert_eq!((&made["number"], &made["body"]), (&json!(1), &json!("@ana has thoughts\n")));
+    assert_eq!(ana.json("issue list")?["items"], json!([]));
+    ana.run(&["issue", "create", "--input", r#"{"title":"Bug","body":"x"}"#])?.fine()?;
+    assert_eq!(ana.json("issue get 1")?["title"], json!("Bug"));
+
+    let stranger = Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["whoami", "--server", &office.url])
+        .env("OAK_HOME", office.dir.path().join("nobody"))
+        .output()?;
+    assert_eq!(stranger.status.code(), Some(4));
+    let gone = ana.oak("--server https://127.0.0.1:1 whoami")?;
+    assert_eq!(gone.code, 4, "{}", gone.err);
+    Ok(())
+}
+
+#[test]
+fn a_second_machine_signs_in_with_approval() -> Any<()> {
+    let office = Office::open()?;
+    let ana = office.person("ana")?;
+    let laptop = office.dir.path().join("laptop.home");
+    let trust = office.certificate.display().to_string();
+    let mut login = Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["login", &office.url, "--trust", &trust, "--label", "laptop"])
+        .env("OAK_HOME", &laptop)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut lines = BufReader::new(login.stderr.take().ok_or("no output")?).lines();
+    let first = lines.next().ok_or("no code")??;
+    let code = first.strip_prefix("code: ").ok_or("no code")?;
+    ana.oak(&format!("device approve {code} --server {}", office.url))?.fine()?;
+    assert!(login.wait()?.success());
+    let on_laptop = |words: &[&str]| -> Any<Said> {
+        let output = Command::new(env!("CARGO_BIN_EXE_oak")).args(words).env("OAK_HOME", &laptop).output()?;
+        Said::from(words, output)
+    };
+    assert!(on_laptop(&["whoami"])?.fine()?.out.starts_with("ana on "));
+    use std::os::unix::fs::MetadataExt;
+    for entry in walk(&laptop)? {
+        let mode = fs::metadata(&entry)?.mode() & 0o077;
+        assert_eq!(mode, 0, "{} can be read by others", entry.display());
+    }
+    on_laptop(&["logout"])?.fine()?;
+    on_laptop(&["whoami"])?.exits(4)?;
+    ana.oak("whoami")?.fine()?;
+    Ok(())
+}
+
+fn walk(root: &Path) -> Any<Vec<PathBuf>> {
+    let mut found = vec![root.to_path_buf()];
+    let mut next = 0;
+    while next < found.len() {
+        if found[next].is_dir() {
+            for entry in fs::read_dir(found[next].clone())? {
+                found.push(entry?.path());
+            }
+        }
+        next += 1;
+    }
+    Ok(found)
+}
+
+#[test]
+fn files_and_events_go_through_the_command() -> Any<()> {
+    let office = Office::open()?;
+    let ana = office.person("ana")?;
+    found(&ana)?;
+    ana.oak("release create v1 --revision main")?.fine()?;
+    let bytes: Vec<u8> = (0..3_000_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let file = office.dir.path().join("tool.bin");
+    fs::write(&file, &bytes)?;
+    ana.run(&["upload", "v1", &file.display().to_string()])?.fine()?;
+    ana.oak("release publish v1")?.fine()?;
+    ana.oak("download v1 tool.bin -o ../fetched.bin")?.fine()?;
+    assert!(fs::read(office.dir.path().join("fetched.bin"))? == bytes);
+    ana.oak("download v1 tool.bin -o ../fetched.bin")?.exits(1)?;
+
+    ana.oak("export ../app.oak")?.fine()?;
+    ana.oak("import ../app.oak")?.exits(3)?;
+    let about = ana.json("server info")?;
+    let other = Office::open()?;
+    let olga = other.operator("olga")?;
+    let archive = office.dir.path().join("app.oak").display().to_string();
+    olga.run(&["import", &archive, "--name", "copy"])?.exits(4)?;
+    let key = about["signing_keys"][0].to_string();
+    olga.run(&["server", "trust", "--name", "first", "--public-key", &key])?.fine()?;
+    olga.run(&["import", &archive, "--name", "copy"])?.fine()?;
+    let copy = other.dir.path().join("copy");
+    olga.run_in(other.dir.path(), &["clone", "olga/copy"])?.fine()?;
+    assert_eq!(fs::read_to_string(copy.join("shared.txt"))?, SHARED);
+
+    let started = now_ns();
+    let events = ana.oak("watch --after 0 --count 1 --json")?.fine()?.out;
+    assert!(events.lines().next().is_some_and(|line| line.contains("change.landed")), "{events}");
+    ana.oak("watch --seconds 1")?.fine()?;
+    assert!(now_ns() - started < 20_000_000_000);
+    Ok(())
+}
+
+#[test]
+fn an_agent_can_do_everything_over_mcp() -> Any<()> {
+    let office = Office::open()?;
+    let ana = office.person("ana")?;
+    let mut server = ana
+        .command(&ana.desk, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut to = server.stdin.take().ok_or("no input")?;
+    let mut from = BufReader::new(server.stdout.take().ok_or("no output")?).lines();
+    let mut ask = |method: &str, params: Value| -> Any<Value> {
+        writeln!(to, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))?;
+        Ok(serde_json::from_str(&from.next().ok_or("closed")??)?)
+    };
+    let hello = ask("initialize", json!({ "protocolVersion": "2025-06-18" }))?;
+    assert_eq!(hello["result"]["protocolVersion"], json!("2025-06-18"));
+    assert_eq!(ask("tools/list", json!({}))?["result"]["tools"].as_array().map(Vec::len), Some(3));
+    assert_eq!(ask("nonsense", json!({}))?["error"]["code"], json!(-32601));
+    let mut tool = |name: &str, arguments: Value| -> Any<Value> {
+        let answer = ask("tools/call", json!({ "name": name, "arguments": arguments }))?;
+        Ok(answer["result"]["structuredContent"].clone())
+    };
+    let hits = tool("oak_search", json!({ "query": "open an issue" }))?;
+    assert!(hits["result"].to_string().contains("oak issue create"));
+    let schema = tool("oak_schema", json!({ "command": "issue create" }))?;
+    assert!(schema["result"]["input"]["properties"]["title"].is_object());
+
+    ana.write("a.txt", "a\n")?;
+    let mut run = |words: &[&str]| tool("oak_run", json!({ "args": words }));
+    assert_eq!(run(&["init"])?["ok"], json!(true));
+    assert_eq!(run(&["commit", "-m", "start"])?["ok"], json!(true));
+    let address = format!("{}/ana/app", office.url);
+    assert_eq!(run(&["connect", &address, "--create"])?["ok"], json!(true));
+    assert_eq!(run(&["land"])?["result"]["report"]["status"], json!("landed"));
+    assert_eq!(run(&["status", "--bogus"])?["error"]["kind"], json!("invalid"));
+    assert_eq!(run(&["watch"])?["ok"], json!(false));
+    assert_eq!(run(&["watch", "--after", "0", "--count", "1"])?["result"]["events"][0]["kind"], json!("change.landed"));
+    let made = tool(
+        "oak_run",
+        json!({ "args": ["issue", "create"], "input": { "title": "From an agent" }, "dry_run": true }),
+    )?;
+    assert_eq!(made["result"]["number"], json!(1));
+    let listed = tool("oak_run", json!({ "args": ["issue", "list"] }))?;
+    assert_eq!(listed["result"]["items"], json!([]));
+    drop(to);
+    assert!(server.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn an_agent_has_its_own_key_and_its_help_is_credited() -> Any<()> {
+    let office = Office::open()?;
+    let ana = office.person("ana")?;
+    found(&ana)?;
+    let ben = office.person("ben")?;
+    ana.oak("collaborator set ben --role write")?.fine()?;
+    join(&ben, &[])?;
+
+    let agents = office.dir.path().join("agents");
+    let coder = agents.join("coder").display().to_string();
+    let made = ana.run(&["agent", "coder", "--into", &coder, "--model", "m1"])?.fine()?;
+    assert!(made.out.contains("OAK_KEY_FILE="));
+    assert_eq!(ana.run(&["agent", "coder", "--into", &coder])?.code, 1);
+
+    ana.write("helped.txt", "together\n")?;
+    ana.run(&["commit", "-m", "with help", "--helper", &coder])?.fine()?;
+    ben.save("other.txt", "first\n")?;
+    ben.oak("land")?.fine()?;
+    ana.oak("sync")?.fine()?;
+    ana.oak("land")?.fine()?;
+    let credited = ana.json("change get main")?.to_string();
+    assert!(credited.contains("oak.contributors.v1") && credited.contains("/coder"), "{credited}");
+
+    let token = fs::read_to_string(agents.join("coder/token"))?;
+    let as_agent = |words: &[&str]| -> Any<Said> {
+        let mut command = ana.command(&ana.desk, words);
+        command.env("OAK_TOKEN", &token).env("OAK_KEY_FILE", agents.join("coder/key"));
+        Said::from(words, command.output()?)
+    };
+    ana.write("own.txt", "by the agent\n")?;
+    as_agent(&["commit", "-m", "alone"])?.fine()?;
+    as_agent(&["land"])?.fine()?;
+    let own = ana.json("change get main")?.to_string();
+    assert!(own.contains("/coder"), "{own}");
+    assert_ne!(as_agent(&["repo", "create", "second"])?.code, 0);
+    Ok(())
+}
+
+#[test]
+fn the_operator_guide_uses_commands_that_exist() -> Any<()> {
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_oak"));
+    let checked: usize = oaktree_server::guide::TOPICS
+        .iter()
+        .map(|topic| oaktree_testing::scrape::check_commands("oak", binary, topic.text))
+        .sum::<Any<usize>>()?;
+    assert!(checked >= 5, "only {checked} commands were checked");
+    Ok(())
+}

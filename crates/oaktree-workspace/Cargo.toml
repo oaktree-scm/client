@@ -1,0 +1,32 @@
+[package]
+name = "oaktree-workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oaktree-client = { path = "../oaktree-client" }
+oaktree-core = { path = "../oaktree-core" }
+oaktree-crypto = { path = "../oaktree-crypto" }
+oaktree-derive = { path = "../oaktree-derive" }
+oaktree-merge = { path = "../oaktree-merge" }
+oaktree-mount = { path = "../oaktree-mount" }
+oaktree-platform = { path = "../oaktree-platform" }
+oaktree-storage = { path = "../oaktree-storage" }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+ciborium = { workspace = true }
+globset = { workspace = true }
+rustix = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+oaktree-merge = { path = "../oaktree-merge" }
+proptest = { workspace = true }
+oaktree-testing = { path = "../oaktree-testing" }
+tokio = { workspace = true }
