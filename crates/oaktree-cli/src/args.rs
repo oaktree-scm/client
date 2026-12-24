@@ -54,28 +54,43 @@ pub struct Side {
 pub enum StashDo {
     #[command(about = "Put uncommitted work aside")]
     Save {
-        #[arg(short, long, default_value = "work in progress")]
+        #[arg(short, long, default_value = "work in progress", help = "What to call it")]
         message: String,
     },
     #[command(about = "List what was put aside")]
     List,
     #[command(about = "Bring stashed work back; the newest unless named")]
-    Apply { name: Option<String> },
+    Apply {
+        #[arg(help = "Its name in 'oak stash list'; the newest unless given")]
+        name: Option<String>,
+    },
     #[command(about = "Delete a stash")]
-    Drop { name: String },
+    Drop {
+        #[arg(help = "Its name in 'oak stash list'")]
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
 pub enum BisectDo {
     #[command(about = "This change works")]
-    Good { revision: Option<String> },
+    Good {
+        #[arg(help = "The one checked out unless given")]
+        revision: Option<String>,
+    },
     #[command(about = "This change is broken")]
-    Bad { revision: Option<String> },
+    Bad {
+        #[arg(help = "The one checked out unless given")]
+        revision: Option<String>,
+    },
     #[command(about = "This change can't be tested")]
-    Skip { revision: Option<String> },
+    Skip {
+        #[arg(help = "The one checked out unless given")]
+        revision: Option<String>,
+    },
     #[command(about = "Test with a command: 0 is good, 125 skips, anything else is bad")]
     Run {
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, help = "The command and its arguments")]
         command: Vec<String>,
     },
     #[command(about = "Go back to where you started")]
@@ -86,9 +101,9 @@ pub enum BisectDo {
 pub enum Command {
     #[command(about = "Start a workspace here; existing files are kept and can be committed")]
     Init {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", help = "Folder to start in; made if it is missing")]
         dir: PathBuf,
-        #[arg(long, default_value = "main")]
+        #[arg(long, default_value = "main", help = "Name of the first branch")]
         branch: String,
         #[arg(long, help = "Name for your changes until you sign in")]
         author: Option<String>,
@@ -97,8 +112,9 @@ pub enum Command {
     Clone {
         #[arg(help = "<org>/<repo>, or https://<host>/<org>/<repo>")]
         address: String,
+        #[arg(help = "Folder to put it in; named after the repository unless given")]
         into: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Branch to check out; the repository's default unless given")]
         branch: Option<String>,
         #[arg(long = "only", value_name = "PATH", help = "Check out only this path; may be repeated")]
         only: Vec<String>,
@@ -109,12 +125,16 @@ pub enum Command {
     },
     #[command(about = "Bring back a virtual checkout, such as after a restart of this machine")]
     Mount {
+        #[arg(help = "Folder of the checkout; this one unless given")]
         dir: Option<PathBuf>,
         #[arg(long, help = "Stay in this command until it is unmounted")]
         foreground: bool,
     },
     #[command(about = "Take a virtual checkout away; your edits are kept for 'oak mount'")]
-    Unmount { dir: Option<PathBuf> },
+    Unmount {
+        #[arg(help = "Folder of the checkout; this one unless given")]
+        dir: Option<PathBuf>,
+    },
     #[command(about = "Connect this workspace to a repository on a server")]
     Connect {
         #[arg(help = "<org>/<repo>, or https://<host>/<org>/<repo>")]
@@ -128,10 +148,11 @@ pub enum Command {
     Status,
     #[command(about = "Record changes; everything changed unless paths are given")]
     Commit {
-        #[arg(short, long)]
+        #[arg(short, long, help = "What you changed and why; the first line is the title")]
         message: String,
+        #[arg(help = "Record only these files or folders")]
         paths: Vec<String>,
-        #[arg(long)]
+        #[arg(long, help = "Record a change even if no file changed")]
         allow_empty: bool,
         #[arg(
             long = "helper",
@@ -142,96 +163,111 @@ pub enum Command {
     },
     #[command(about = "Show differences: uncommitted work, since a revision, or between two")]
     Diff {
+        #[arg(help = "Compare from this revision; your last commit unless given")]
         from: Option<String>,
+        #[arg(help = "Compare to this revision; your files unless given")]
         to: Option<String>,
-        #[arg(long = "path", value_name = "PATH")]
+        #[arg(long = "path", value_name = "PATH", help = "Only this file or folder; may be repeated")]
         paths: Vec<String>,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, help = "Unchanged lines to show around each difference")]
         context: usize,
         #[arg(long, help = "Only list the files")]
         names: bool,
     },
     #[command(about = "List changes, newest first")]
     Log {
+        #[arg(help = "Start here; what is checked out unless given")]
         revision: Option<String>,
         #[arg(long, value_name = "PATH", help = "Only changes to this file")]
         path: Option<String>,
         #[arg(long, requires = "path", help = "Go on with the file it was copied or moved from")]
         follow: bool,
-        #[arg(short = 'n', long, default_value_t = 20)]
+        #[arg(short = 'n', long, default_value_t = 20, help = "Most changes to list")]
         limit: usize,
     },
     #[command(about = "Show one change, or a file as it was in that change")]
     Show {
-        #[arg(default_value = "HEAD")]
+        #[arg(default_value = "HEAD", help = "A branch, tag or change")]
         revision: String,
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", help = "Print this file instead of the change")]
         file: Option<String>,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, help = "Unchanged lines to show around each difference")]
         context: usize,
     },
     #[command(about = "Show who last changed each line")]
     Blame {
+        #[arg(help = "The file")]
         path: String,
-        #[arg(long)]
+        #[arg(long, help = "As it was in this revision")]
         revision: Option<String>,
     },
     #[command(about = "Search the contents of files")]
     Search {
+        #[arg(help = "Text to look for")]
         query: String,
-        #[arg(long)]
+        #[arg(long, help = "Search this revision; what is checked out unless given")]
         revision: Option<String>,
-        #[arg(long = "path", value_name = "PATH")]
+        #[arg(long = "path", value_name = "PATH", help = "Only this file or folder; may be repeated")]
         paths: Vec<String>,
-        #[arg(short = 'n', long, default_value_t = 100)]
+        #[arg(short = 'n', long, default_value_t = 100, help = "Most lines to list")]
         limit: usize,
     },
     #[command(about = "List branches, or create, rename or delete one")]
     Branch {
+        #[arg(help = "The branch; leave out to list them")]
         name: Option<String>,
-        #[arg(long, value_name = "REVISION", requires = "name")]
+        #[arg(long, value_name = "REVISION", requires = "name", help = "Start it here instead of at the current change")]
         at: Option<String>,
-        #[arg(long, value_name = "NAME", requires = "name", conflicts_with_all = ["at", "delete"])]
+        #[arg(long, value_name = "NAME", requires = "name", conflicts_with_all = ["at", "delete"], help = "Give the branch this name")]
         rename_to: Option<String>,
-        #[arg(long, requires = "name", conflicts_with = "at")]
+        #[arg(long, requires = "name", conflicts_with = "at", help = "Delete the branch")]
         delete: bool,
         #[arg(long, requires = "delete", help = "Delete even if its changes are nowhere else")]
         force: bool,
     },
     #[command(about = "Go to a branch, tag or change")]
     Switch {
+        #[arg(help = "A branch, tag or change")]
         target: String,
         #[arg(short, long, help = "Create the branch here first")]
         create: bool,
     },
     #[command(about = "List tags, or create or delete one")]
     Tag {
+        #[arg(help = "The tag; leave out to list them")]
         name: Option<String>,
-        #[arg(long, value_name = "REVISION", requires = "name")]
+        #[arg(long, value_name = "REVISION", requires = "name", help = "Tag this instead of the current change")]
         at: Option<String>,
-        #[arg(long, requires = "name", conflicts_with = "at")]
+        #[arg(long, requires = "name", conflicts_with = "at", help = "Delete the tag")]
         delete: bool,
     },
     #[command(about = "Merge another branch or change into this one")]
     Merge {
+        #[arg(help = "The branch or change to merge")]
         source: String,
-        #[arg(short, long)]
+        #[arg(short, long, help = "What the merge is for")]
         message: Option<String>,
     },
     #[command(about = "Replay your changes on top of another revision")]
-    Rebase { onto: String },
+    Rebase {
+        #[arg(help = "The branch or change to start from")]
+        onto: String,
+    },
     #[command(about = "Copy changes onto this branch")]
     CherryPick {
-        #[arg(required = true)]
+        #[arg(required = true, help = "The changes to copy, oldest first")]
         revisions: Vec<String>,
     },
     #[command(about = "Make a change that undoes an earlier one")]
-    Revert { revision: String },
+    Revert {
+        #[arg(help = "The change to undo")]
+        revision: String,
+    },
     #[command(about = "Put files back as they were")]
     Restore {
-        #[arg(required = true)]
+        #[arg(required = true, help = "Files or folders to put back")]
         paths: Vec<String>,
-        #[arg(long, value_name = "REVISION")]
+        #[arg(long, value_name = "REVISION", help = "Take them from this revision; your last commit unless given")]
         from: Option<String>,
     },
     #[command(about = "Put uncommitted work aside and bring it back")]
@@ -253,19 +289,21 @@ pub enum Command {
     },
     #[command(about = "List conflicts, or mark files as resolved")]
     Resolve {
+        #[arg(help = "Files you have fixed; leave out to list the conflicts")]
         paths: Vec<String>,
         #[command(flatten)]
         side: Side,
     },
     #[command(about = "Go on after resolving conflicts")]
     Continue {
-        #[arg(short, long)]
+        #[arg(short, long, help = "Message for the finished change")]
         message: Option<String>,
     },
     #[command(about = "Give up the operation in progress and go back")]
     Abort,
     #[command(about = "Show or choose which paths are checked out")]
     Sparse {
+        #[arg(help = "Check out only these; leave out to show the choice")]
         paths: Vec<String>,
         #[arg(long, conflicts_with = "paths", help = "Check out everything")]
         full: bool,
@@ -274,7 +312,7 @@ pub enum Command {
     Sync,
     #[command(about = "Put your changes on the server's branch")]
     Land {
-        #[arg(long, value_name = "BRANCH")]
+        #[arg(long, value_name = "BRANCH", help = "Branch to land on; the one with the same name unless given")]
         onto: Option<String>,
     },
     #[command(about = "Upload your changes without landing them")]
@@ -283,13 +321,13 @@ pub enum Command {
     Propose {
         #[arg(long, help = "Defaults to the first line of your last change")]
         title: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Defaults to the rest of the message of your last change")]
         description: Option<String>,
         #[arg(long, value_name = "BRANCH", help = "Branch to land on")]
         onto: Option<String>,
-        #[arg(long = "reviewer", value_name = "ACCOUNT")]
+        #[arg(long = "reviewer", value_name = "ACCOUNT", help = "Ask this person; may be repeated")]
         reviewers: Vec<String>,
-        #[arg(long)]
+        #[arg(long, help = "Nobody can land it until it is marked as ready")]
         draft: bool,
         #[arg(long, value_name = "NUMBER", conflicts_with = "draft", help = "Upload a new version of this review")]
         review: Option<u64>,
@@ -298,7 +336,7 @@ pub enum Command {
     Fsck,
     #[command(about = "Sign in on this machine; someone signed in approves the code it shows")]
     Login {
-        #[arg(value_name = "URL")]
+        #[arg(value_name = "URL", help = "https://<host>; the server of this workspace unless given")]
         address: Option<String>,
         #[arg(long, help = "Name for this machine")]
         label: Option<String>,
@@ -314,20 +352,22 @@ pub enum Command {
     },
     #[command(about = "Open an account")]
     Register {
+        #[arg(help = "The account name you want")]
         name: String,
-        #[arg(value_name = "URL")]
+        #[arg(value_name = "URL", help = "https://<host>; the server of this workspace unless given")]
         address: Option<String>,
         #[arg(long, help = "Invitation code")]
         code: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Your name as others see it")]
         display_name: Option<String>,
         #[command(flatten)]
         trust: Trust,
     },
     #[command(about = "Get back into an account with a recovery code")]
     Recover {
+        #[arg(help = "The code from 'oak account invite'")]
         code: String,
-        #[arg(value_name = "URL")]
+        #[arg(value_name = "URL", help = "https://<host>; the server of this workspace unless given")]
         address: Option<String>,
         #[command(flatten)]
         trust: Trust,
@@ -336,6 +376,7 @@ pub enum Command {
     Whoami,
     #[command(about = "Make an agent that works under your name, with its own key and token")]
     Agent {
+        #[arg(help = "What to call it")]
         name: String,
         #[arg(long, value_name = "DIR", help = "A new folder for its key and token")]
         into: PathBuf,
@@ -370,35 +411,46 @@ pub enum Command {
     },
     #[command(about = "Add a file to a draft release")]
     Upload {
+        #[arg(help = "The tag of the release")]
         tag: String,
+        #[arg(help = "The file on this machine")]
         file: PathBuf,
-        #[arg(long)]
+        #[arg(long, help = "Name in the release; the same unless given")]
         name: Option<String>,
-        #[arg(long, default_value = "application/octet-stream")]
+        #[arg(long, default_value = "application/octet-stream", help = "Its media type")]
         content_type: String,
     },
     #[command(about = "Download a file of a release")]
     Download {
+        #[arg(help = "The tag of the release")]
         tag: String,
+        #[arg(help = "The file in the release")]
         name: String,
-        #[arg(short, long, value_name = "FILE")]
+        #[arg(short, long, value_name = "FILE", help = "Where to put it; the same name here unless given")]
         output: Option<PathBuf>,
     },
     #[command(about = "Save a whole repository as a signed archive")]
-    Export { output: PathBuf },
+    Export {
+        #[arg(help = "File to write")]
+        output: PathBuf,
+    },
     #[command(about = "Create a repository from a signed archive")]
     Import {
+        #[arg(help = "A file that 'oak export' wrote")]
         archive: PathBuf,
-        #[arg(long)]
+        #[arg(long, help = "Put it in this organization")]
         org: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Name for the repository; the same unless given")]
         name: Option<String>,
     },
     #[command(about = "Find commands by what they do")]
-    Commands { words: Vec<String> },
+    Commands {
+        #[arg(help = "What it should do")]
+        words: Vec<String>,
+    },
     #[command(about = "Show the exact input of a command as JSON Schema")]
     Schema {
-        #[arg(required = true)]
+        #[arg(required = true, help = "The command, such as 'issue create'")]
         command: Vec<String>,
     },
     #[command(about = "Explain how to work with Oak")]
@@ -438,6 +490,25 @@ mod tests {
         let mut found = Vec::new();
         clashes(&command, &global, "oak", &mut found);
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    fn unexplained(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+        for inner in command.get_subcommands() {
+            let path = format!("{path} {}", inner.get_name());
+            if inner.get_about().is_none() {
+                found.push(path.clone());
+            }
+            let bare = inner.get_arguments().filter(|arg| arg.get_help().is_none());
+            found.extend(bare.map(|arg| format!("{path}: {}", arg.get_id())));
+            unexplained(inner, &path, found);
+        }
+    }
+
+    #[test]
+    fn every_command_and_argument_is_explained() {
+        let mut found = Vec::new();
+        unexplained(&Cli::command(), "oak", &mut found);
+        assert!(found.is_empty(), "{found:#?}");
     }
 
     #[test]
