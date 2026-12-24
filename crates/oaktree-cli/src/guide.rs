@@ -14,23 +14,28 @@ const BEGIN: &str = "<!-- oak guide: begin -->";
 const END: &str = "<!-- oak guide: end -->";
 const MOST_FOUND: usize = 25;
 
-const HOW: &str = "\
-# Working with Oak
+const HOW: &str = include_str!("../guide/work.md");
+const TOPICS: &[(&str, &str)] = &[
+    ("pipelines", include_str!("../guide/pipelines.md")),
+    ("agents", include_str!("../guide/agents.md")),
+    ("rules", include_str!("../guide/rules.md")),
+];
 
-This project is kept in Oak. The command is `oak`.
-
-- `oak status` says where you are and what to do next.
-- Edit files, then `oak commit -m \"what and why\"`. There is no staging step; every changed file is
-  recorded unless you name paths.
-- `oak sync` brings in other people's changes and replays yours on top.
-- `oak land` puts your changes on the server. If the branch needs a review, use `oak propose`.
-- `oak undo` takes back the last command that changed this workspace. Nothing you committed is lost.
-- When something conflicts, `oak resolve` lists the files. Edit them, then `oak resolve <path>` and
-  `oak continue`; `oak abort` goes back.
-- Add `--json` for machine-readable output and `--dry-run` to only check.
-- `oak commands <words>` finds a command; `oak <command> --help` explains it.
-
-";
+const ALSO_CALLED: &[(&str, &str)] = &[
+    ("oak register", "sign up signup join new account"),
+    ("oak login", "sign in signin authenticate"),
+    ("oak land", "push publish upload submit"),
+    ("oak propose", "pull request pr share"),
+    ("oak sync", "pull fetch update"),
+    ("oak switch", "checkout"),
+    ("oak repo set-policy", "require approval protect branch rule checks before landing"),
+    ("oak collaborator set", "give access share repository permission"),
+    ("oak member set", "invite add person organization"),
+    ("oak agent", "bot robot automation token limited key"),
+    ("oak service-account create", "bot robot automation"),
+    ("oak review resolve-comment", "answer thread"),
+    ("oak issue update", "close reopen"),
+];
 
 pub fn servers_part() -> String {
     let names: Vec<String> = nouns().into_iter().map(dashed).collect();
@@ -51,7 +56,14 @@ pub fn servers_part() -> String {
     )
 }
 
-pub fn show(session: &Session, install: bool) -> Done<Report> {
+pub fn show(session: &Session, topic: Option<&str>, install: bool) -> Done<Report> {
+    if let Some(topic) = topic {
+        let Some((_, text)) = TOPICS.iter().find(|(name, _)| *name == topic) else {
+            let names: Vec<&str> = TOPICS.iter().map(|(name, _)| *name).collect();
+            return usage(format!("there is no topic '{topic}'; there is {}", names.join(", ")));
+        };
+        return Ok(Report::new(text, *text)?);
+    }
     if !install {
         return Ok(Report::new(&HOW, HOW)?);
     }
@@ -103,7 +115,7 @@ fn all_commands() -> Vec<Known> {
     all
 }
 
-fn stem(word: &str) -> &str {
+pub fn stem(word: &str) -> &str {
     ["ing", "es", "ed", "s"]
         .into_iter()
         .find_map(|end| word.strip_suffix(end).filter(|rest| rest.len() > 2))
@@ -113,12 +125,16 @@ fn stem(word: &str) -> &str {
 fn score(known: &Known, words: &[String]) -> usize {
     let name = known.command.to_lowercase();
     let about = known.about.to_lowercase();
+    let also = ALSO_CALLED.iter().find(|(command, _)| *command == known.command);
+    let also: Vec<&str> = also.into_iter().flat_map(|(_, words)| words.split(' ')).map(stem).collect();
     words
         .iter()
         .map(|word| {
             let word = stem(word);
             if name.split([' ', '-']).any(|part| stem(part) == word) {
                 4
+            } else if also.contains(&word) {
+                3
             } else if name.contains(word) {
                 2
             } else {
@@ -135,6 +151,12 @@ pub fn find(words: &[String]) -> Done<Report> {
         .map(str::to_lowercase)
         .collect();
     let mut all = all_commands();
+    all.extend(Cli::command().get_arguments().filter_map(|option| {
+        Some(Known {
+            command: format!("oak ... --{}", option.get_long()?),
+            about: option.get_help()?.to_string(),
+        })
+    }));
     if !words.is_empty() {
         let mut scored: Vec<(usize, Known)> =
             all.into_iter().map(|known| (score(&known, &words), known)).collect();
@@ -219,7 +241,7 @@ pub fn schema(words: &[String]) -> Done<Report> {
 
 #[cfg(test)]
 mod tests {
-    use super::{all_commands, find, schema};
+    use super::{ALSO_CALLED, all_commands, find, schema};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -233,6 +255,12 @@ mod tests {
         assert_eq!(first("create issue")?, "oak issue create");
         assert_eq!(first("list releases")?, "oak release list");
         assert_eq!(first("undo")?, "oak undo");
+        assert_eq!(first("sign up")?, "oak register");
+        assert_eq!(first("require approval")?, "oak repo set-policy");
+        assert_eq!(first("protect branch")?, "oak repo set-policy");
+        assert_eq!(first("trust certificate")?, "oak ... --trust");
+        let known: Vec<String> = all_commands().into_iter().map(|known| known.command).collect();
+        assert!(ALSO_CALLED.iter().all(|(command, _)| known.iter().any(|one| one == command)));
         assert!(all_commands().iter().all(|known| !known.about.is_empty()));
         Ok(())
     }

@@ -1,8 +1,9 @@
 use crate::output::Exit;
-use oaktree_auth::AuthError;
+use oaktree_auth::{AuthError, Permissions};
 use oaktree_client::ClientError;
 use oaktree_core::CoreError;
 use oaktree_crypto::CryptoError;
+use oaktree_platform::orgs::Role;
 use oaktree_platform::{ErrorKind, PlatformError};
 use oaktree_storage::StorageError;
 use oaktree_workspace::WorkspaceError;
@@ -31,6 +32,8 @@ pub enum CliError {
     Usage(String),
     #[error("{0}")]
     Failed(String),
+    #[error("{0}")]
+    Advised(Box<CliError>, String),
     #[error("you are not signed in to {0}")]
     NotSignedIn(String),
     #[error("no server is set")]
@@ -126,6 +129,14 @@ fn of_workspace(error: &WorkspaceError) -> (&'static str, Exit) {
     }
 }
 
+fn missing_role(message: &str) -> Option<String> {
+    let needed = Permissions::parse(message.strip_prefix("you need '")?.split_once('\'')?.0)?;
+    Some(match Role::ALL.iter().find(|role| role.permissions().contains(needed)) {
+        Some(role) => format!("ask an administrator for the '{}' role", role.name()),
+        None => "ask whoever runs this server".to_string(),
+    })
+}
+
 impl CliError {
     pub fn class(&self) -> (&'static str, Exit) {
         match self {
@@ -133,6 +144,7 @@ impl CliError {
             Self::Client(inner) => of_client(inner),
             Self::Storage(inner) => of_storage(inner),
             Self::Platform(inner) => of_kind(inner.kind()),
+            Self::Advised(inner, _) => inner.class(),
             Self::Usage(_) | Self::Core(_) | Self::Json(_) => ("invalid", Exit::Usage),
             Self::NotSignedIn(_) => ("unauthenticated", Exit::Denied),
             Self::NoServer => ("no_server", Exit::Usage),
@@ -145,14 +157,34 @@ impl CliError {
         }
     }
 
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Client(error) | Self::Workspace(WorkspaceError::Client(error)) => error.status(),
+            _ => None,
+        }
+    }
+
+    pub fn advise(self, step: impl Into<String>) -> Self {
+        Self::Advised(Box::new(self), step.into())
+    }
+
     pub fn next(&self) -> Vec<String> {
+        if let Self::Advised(inner, step) = self {
+            return [inner.next(), vec![step.clone()]].concat();
+        }
         let steps: &[&str] = match self {
             Self::NotSignedIn(_) => &["oak login"],
             Self::NoServer => &["oak --server https://<host> ...", "export OAK_SERVER=https://<host>"],
             Self::Client(error) | Self::Workspace(WorkspaceError::Client(error)) => {
-                match error.status() {
-                    Some(401) => &["oak login"],
-                    Some(403) => &["oak whoami"],
+                match error {
+                    ClientError::Unreachable(why) if why.contains("UnknownIssuer") => {
+                        &["if you know its certificate, add: --trust <certificate.pem>"]
+                    }
+                    ClientError::Refused(status, why) => match status.as_u16() {
+                        401 => &["oak login"],
+                        403 => return missing_role(&why.message).into_iter().collect(),
+                        _ => &[],
+                    },
                     _ => &[],
                 }
             }

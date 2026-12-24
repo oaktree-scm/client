@@ -11,7 +11,6 @@ use crate::output::{Exit, Report};
 use crate::session::{Desk, Session};
 use crate::{guide, server_ops, text};
 use oaktree_workspace::IntegrationReport;
-use serde_json::json;
 
 fn integrated(verb: &str, report: &IntegrationReport) -> Done<Report> {
     let done = Report::new(report, text::outcome(verb, report))?;
@@ -30,7 +29,7 @@ impl Desk {
         if session.global.dry_run {
             Report {
                 text: format!("dry run, nothing changed: {}", report.text),
-                next: Vec::new(),
+                next: if report.exit == Exit::Fine { Vec::new() } else { report.next },
                 ..report
             }
         } else {
@@ -56,7 +55,12 @@ pub fn run(session: &Session, command: Command) -> Done<Report> {
             delete,
             force,
         } => local::branch(session, name, at, rename_to, delete.then_some(force)),
-        Command::Tag { name, at, delete } => local::tag(session, name, at, delete),
+        Command::Tag {
+            name,
+            at,
+            delete,
+            share,
+        } => local::tag(session, name, at, delete, share),
         Command::Switch { target, create } => local::switch(session, &target, create),
         Command::Restore { paths, from } => local::restore(session, &paths, from),
         Command::Stash { action } => local::stash(session, action),
@@ -103,10 +107,9 @@ pub fn run(session: &Session, command: Command) -> Done<Report> {
             branch,
             only,
             virtual_files,
-            trust,
         } => {
             let files = if virtual_files { online::Files::OnDemand } else { online::Files::Of(&only) };
-            online::clone(session, &address, into, branch, files, &trust)
+            online::clone(session, &address, into, branch, files)
         }
         Command::Mount { dir, foreground } => mounting::mount(session, dir, foreground),
         Command::Unmount { dir } => mounting::unmount(session, dir),
@@ -117,7 +120,6 @@ pub fn run(session: &Session, command: Command) -> Done<Report> {
         } => online::connect(session, &address, create, visibility),
         Command::Sync => online::sync(session),
         Command::Land { onto } => online::land(session, onto),
-        Command::Share => online::share(session),
         Command::Propose {
             title,
             description,
@@ -146,38 +148,46 @@ pub fn run(session: &Session, command: Command) -> Done<Report> {
             address,
             label,
             sso,
-            trust,
-        } => account::login(session, address, label, sso, &trust),
+        } => account::login(session, address, label, sso),
         Command::Logout { force } => account::logout(session, force),
         Command::Register {
             name,
             address,
             code,
             display_name,
-            trust,
-        } => account::register(session, &name, address, code, display_name, &trust),
+        } => account::register(session, &name, address, code, display_name),
         Command::Recover {
             code,
             address,
-            trust,
-        } => account::recover(session, &code, address, &trust),
+        } => account::recover(session, &code, address),
         Command::Whoami => account::whoami(session),
         Command::Agent {
             name,
             into,
+            paths,
+            allow,
             model,
             harness,
             ttl_seconds,
             everywhere,
+            lasting,
         } => {
-            let spec = json!({ "name": name, "model_id": model, "harness_id": harness });
-            account::agent(session, spec, &into, ttl_seconds, everywhere)
+            let wanted = account::NewAgent {
+                name,
+                into,
+                paths,
+                allow,
+                model,
+                harness,
+                ttl_seconds,
+                everywhere,
+            };
+            if lasting { account::service(session, wanted) } else { account::agent(session, wanted) }
         }
         Command::Cache {
             address,
             off,
-            trust,
-        } => account::cache(session, address, off, &trust),
+        } => account::cache(session, address, off),
         Command::Upload {
             tag,
             file,
@@ -189,7 +199,7 @@ pub fn run(session: &Session, command: Command) -> Done<Report> {
         Command::Import { archive, org, name } => transfer::import(session, &archive, org, name),
         Command::Commands { words } => guide::find(&words),
         Command::Schema { command } => guide::schema(&command),
-        Command::Guide { install } => guide::show(session, install),
+        Command::Guide { topic, install } => guide::show(session, topic.as_deref(), install),
         Command::Mcp => crate::mcp::serve(session),
         Command::OnServer(words) => server_ops::run(session, &words, None),
     }

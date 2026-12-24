@@ -102,6 +102,7 @@ fn run(global: &Global, wanted: Run) -> Done<Report> {
         server: cli.global.server.or_else(|| global.server.clone()),
         repo: cli.global.repo.or_else(|| global.repo.clone()),
         dir: wanted.dir.or(cli.global.dir).or_else(|| global.dir.clone()),
+        trust: cli.global.trust.or_else(|| global.trust.clone()),
     };
     match cli.command {
         Command::Mcp => usage("this is already an MCP server"),

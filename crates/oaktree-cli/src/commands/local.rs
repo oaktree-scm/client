@@ -1,13 +1,18 @@
 use crate::args::StashDo;
-use crate::error::Done;
+use crate::error::{CliError, Done};
 use crate::home::helper;
 use crate::output::{Exit, Report};
-use crate::session::Session;
+use crate::session::{Desk, Session};
 use crate::text;
 use oaktree_client::now_ns;
+use oaktree_client::remote::Remote;
 use oaktree_crypto::ObjectId;
+use oaktree_platform::operation::Page;
+use oaktree_platform::pipeline_spec::{PROJECT_FILE, ProjectFile};
+use oaktree_platform::refs::RefInfo;
 use oaktree_workspace::{CommitOptions, HydrationMode, Workspace, WorkspaceError};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +77,11 @@ pub fn status(session: &Session) -> Done<Report> {
     })
 }
 
+fn project_file_problem(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(PROJECT_FILE)).ok()?;
+    ProjectFile::parse(&text).err().map(|error| error.to_string())
+}
+
 pub fn commit(
     session: &Session,
     message: &str,
@@ -99,25 +109,30 @@ pub fn commit(
         text::short(&report.changeset_id),
         if report.signed_post_quantum { "" } else { " (unsigned: not signed in)" },
     );
-    let done = Report::new(&report, text)?;
+    let mut done = Report::new(&report, text)?;
+    if let Some(problem) = project_file_problem(desk.ws.root()) {
+        done.text = format!("{}\nno pipeline can run: {problem}", done.text);
+        done.result["project_file_problem"] = json!(problem);
+        done = done.then("oak guide pipelines");
+    }
     let step = if desk.remote.is_some() { "oak land" } else { "oak connect <org>/<repo> --create" };
     Ok(desk.finish(session, done.then(step)))
 }
 
-fn refs(desk: &crate::session::Desk, prefix: &str) -> Done<Vec<(String, ObjectId)>> {
+fn refs(desk: &Desk, prefix: &str) -> Done<Vec<(String, ObjectId)>> {
     let mut found = desk.ws.list_refs(prefix)?;
     found.retain(|(name, _)| name.starts_with(prefix));
     Ok(found)
 }
 
-fn list(desk: &crate::session::Desk, prefix: &str, active: Option<&str>) -> Done<Report> {
-    let found = refs(desk, prefix)?;
+fn list_branches(desk: &Desk, active: Option<&str>) -> Done<Report> {
+    let found = refs(desk, "heads/")?;
     let mut text = String::new();
     let mut items = Vec::new();
     for (name, id) in &found {
         let is_active = active == Some(name.as_str());
         let mark = if is_active { '*' } else { ' ' };
-        let shown = name.strip_prefix(prefix).unwrap_or(name);
+        let shown = text::branch(name);
         let _ = writeln!(text, "{mark} {}  {shown}", text::short(id));
         items.push(json!({ "name": shown, "change": id, "current": is_active }));
     }
@@ -139,7 +154,7 @@ pub fn branch(
     let Some(name) = name else {
         let state = desk.ws.state();
         let active = state.detached_at.is_none().then(|| state.active_branch.clone());
-        return list(&desk, "heads/", active.as_deref());
+        return list_branches(&desk, active.as_deref());
     };
     let report = if let Some(force) = delete {
         let was = desk.ws.delete_branch(&name, force, now_ns(), dry_run)?;
@@ -157,30 +172,102 @@ pub fn branch(
     Ok(desk.finish(session, report))
 }
 
+fn tags_on_server(remote: &Remote) -> Done<BTreeMap<String, ObjectId>> {
+    let mut found = BTreeMap::new();
+    let mut after = None;
+    loop {
+        let page: Page<RefInfo> =
+            remote.ask("ref.list", json!({ "prefix": "tags/", "after": after }))?;
+        found.extend(page.items.into_iter().map(|one| (text::branch(&one.name).to_string(), one.target)));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Ok(found),
+        }
+    }
+}
+
+fn list_tags(desk: &Desk) -> Done<Report> {
+    let own: BTreeMap<String, ObjectId> = refs(desk, "tags/")?
+        .into_iter()
+        .map(|(name, id)| (text::branch(&name).to_string(), id))
+        .collect();
+    let there = desk.remote.as_deref().map(tags_on_server).transpose();
+    let (there, unknown) = match there {
+        Ok(there) => (there, None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let names: BTreeSet<&String> = own.keys().chain(there.iter().flat_map(BTreeMap::keys)).collect();
+    let mut text = String::new();
+    let mut items = Vec::new();
+    for name in names {
+        let on_server = there.as_ref().map(|there| there.get(name));
+        let (id, note) = match (own.get(name), on_server) {
+            (Some(id), Some(None)) => (id, "  (only here)"),
+            (Some(id), Some(Some(other))) if id != other => (id, "  (another change on the server)"),
+            (Some(id), _) => (id, ""),
+            (None, Some(Some(id))) => (id, "  (only on the server)"),
+            (None, _) => continue,
+        };
+        let _ = writeln!(text, "  {}  {name}{note}", text::short(id));
+        items.push(json!({
+            "name": name,
+            "change": id,
+            "here": own.contains_key(name),
+            "on_server": on_server.map(|found| found.is_some()),
+        }));
+    }
+    if items.is_empty() {
+        text.push_str("none\n");
+    }
+    if let Some(why) = unknown {
+        let _ = writeln!(text, "the server's tags are missing here: {why}");
+    }
+    Ok(Report::new(&items, text)?)
+}
+
+fn share_tag(session: &Session, desk: &Desk, name: &str, id: &ObjectId) -> Done<Report> {
+    let input = json!({ "name": format!("tags/{name}"), "target": id });
+    let dry_run = session.global.dry_run;
+    let _: Value = desk.connected()?.try_out("ref.set", input, dry_run).map_err(|error| {
+        let error = CliError::from(error);
+        if error.status() == Some(404) { error.advise("oak land, so that the server has the change") } else { error }
+    })?;
+    let text = format!("tagged {} as {name}, here and on the server", text::short(id));
+    Ok(Report::new(&json!({ "name": name, "change": id, "shared": true }), text)?)
+}
+
 pub fn tag(
     session: &Session,
     name: Option<String>,
     at: Option<String>,
     delete: bool,
+    share: bool,
 ) -> Done<Report> {
     let mut desk = session.desk()?;
     let dry_run = session.global.dry_run;
     let Some(name) = name else {
-        return list(&desk, "tags/", None);
+        return list_tags(&desk);
     };
-    let report = if delete {
+    if delete {
         let was = desk.ws.delete_tag(&name, now_ns(), dry_run)?;
         let text = format!("deleted tag {name}, which was at {}", text::short(&was));
-        Report::new(&json!({ "deleted": name, "change": was }), text)?
-    } else {
-        let at = at.map(|at| desk.find(&at)).transpose()?;
-        let (_, id) = desk.ws.create_tag(&name, at.as_deref(), now_ns(), dry_run)?;
-        let text = format!("tagged {} as {name}", text::short(&id));
-        let report = Report::new(&json!({ "name": name, "change": id }), text)?;
-        match desk.remote {
-            Some(_) => report.then(format!("oak ref set tags/{name} --target {id}")),
-            None => report,
+        let report = Report::new(&json!({ "deleted": name, "change": was }), text)?;
+        return Ok(desk.finish(session, report));
+    }
+    let held = desk.ws.get_ref(&format!("tags/{name}"))?;
+    let id = match held.filter(|_| share && at.is_none()) {
+        Some(id) => id,
+        None => {
+            let at = at.map(|at| desk.find(&at)).transpose()?;
+            desk.ws.create_tag(&name, at.as_deref(), now_ns(), dry_run)?.1
         }
+    };
+    let report = if share {
+        share_tag(session, &desk, &name, &id)?
+    } else {
+        let text = format!("tagged {} as {name}", text::short(&id));
+        let report = Report::new(&json!({ "name": name, "change": id, "shared": false }), text)?;
+        if desk.remote.is_some() { report.then(format!("oak tag {name} --share")) } else { report }
     };
     Ok(desk.finish(session, report))
 }
@@ -291,8 +378,17 @@ pub fn undo(session: &Session, list: bool) -> Done<Report> {
         let last = log.operations.iter().rfind(|one| !one.undone).ok_or(WorkspaceError::NothingToUndo)?;
         return Ok(Report::new(last, format!("would undo: {}", last.command))?);
     }
+    let head = desk.ws.current_head()?;
     let undone = desk.ws.undo(now_ns())?;
-    Ok(Report::new(&undone, format!("undid: {}", undone.command))?.then("oak redo"))
+    let mut text = format!("undid: {}", undone.command);
+    let mut steps = vec!["oak redo"];
+    if let Some(head) = head.filter(|head| desk.ws.current_head().ok().flatten() != Some(*head))
+        && desk.ws.is_published(&head)?
+    {
+        let _ = write!(text, "\nonly here: the server still has {}", text::short(&head));
+        steps.push("to take a change back for everyone: oak revert <change>, then oak land");
+    }
+    Ok(steps.into_iter().fold(Report::new(&undone, text)?, Report::then))
 }
 
 pub fn redo(session: &Session) -> Done<Report> {

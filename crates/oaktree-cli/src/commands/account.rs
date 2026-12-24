@@ -1,22 +1,23 @@
-use super::online::trust;
-use crate::args::Trust;
-use crate::error::{CliError, Done};
-use crate::home::{AgentHome, ServerHome};
+use crate::error::{CliError, Done, usage};
+use crate::home::ServerHome;
 use crate::output::{Report, tell};
 use crate::session::Session;
 use crate::text;
-use oaktree_auth::{DeviceLoginStarted, IssuedToken};
-use oaktree_client::{Client, ClientError, Identity, SOCKET, now_ns};
+use oaktree_auth::{DeviceLoginStarted, IssuedToken, Permissions};
+use oaktree_client::{Client, ClientError, Identity, now_ns};
+use oaktree_core::RepoPath;
+use oaktree_crypto::HybridKeypair;
 use oaktree_platform::accounts::WhoAmI;
+use oaktree_platform::orgs::Role;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn fresh_place(
     session: &Session,
     command: &str,
     address: Option<String>,
-    certificates: &Trust,
 ) -> Done<(String, ServerHome)> {
     session.for_real(command)?;
     let server = match address {
@@ -30,7 +31,6 @@ fn fresh_place(
             account.name
         )));
     }
-    trust(&home, certificates)?;
     Ok((server, home))
 }
 
@@ -71,9 +71,8 @@ pub fn login(
     address: Option<String>,
     label: Option<String>,
     sso: Option<String>,
-    certificates: &Trust,
 ) -> Done<Report> {
-    let (server, home) = fresh_place(session, "login", address, certificates)?;
+    let (server, home) = fresh_place(session, "login", address)?;
     let key = home.key_or_new()?;
     let client = visitor(session, &server, &home)?;
     let input = json!({
@@ -107,9 +106,8 @@ pub fn register(
     address: Option<String>,
     code: Option<String>,
     display_name: Option<String>,
-    certificates: &Trust,
 ) -> Done<Report> {
-    let (server, home) = fresh_place(session, "register", address, certificates)?;
+    let (server, home) = fresh_place(session, "register", address)?;
     let key = home.key_or_new()?;
     let client = visitor(session, &server, &home)?;
     let input = json!({
@@ -126,9 +124,8 @@ pub fn recover(
     session: &Session,
     code: &str,
     address: Option<String>,
-    certificates: &Trust,
 ) -> Done<Report> {
-    let (server, home) = fresh_place(session, "recover", address, certificates)?;
+    let (server, home) = fresh_place(session, "recover", address)?;
     let key = home.key_or_new()?;
     let client = visitor(session, &server, &home)?;
     let input = json!({ "code": code, "public_key": key.public_key() });
@@ -164,7 +161,11 @@ pub fn whoami(session: &Session) -> Done<Report> {
     let client = session.signed_in(&server)?;
     let me: WhoAmI = session.wait(client.ask("account.show", json!({})))?;
     let mut result = serde_json::to_value(&me)?;
-    let text = format!("{} on {server}\nmay: {}", me.actor, me.permissions);
+    let mut text = format!("{} on {server}\nmay: {}", me.actor, me.permissions);
+    if !me.write_paths.is_empty() {
+        let paths: Vec<String> = me.write_paths.iter().map(ToString::to_string).collect();
+        text.push_str(&format!("\nmay change files only under: {}", paths.join(", ")));
+    }
     if let Value::Object(fields) = &mut result {
         fields.insert("server".to_string(), json!(server));
     }
@@ -175,15 +176,12 @@ pub fn cache(
     session: &Session,
     address: Option<String>,
     off: bool,
-    certificates: &Trust,
 ) -> Done<Report> {
     let mut settings = session.home.settings()?;
     if address.is_some() || off {
         session.for_real("cache")?;
-        if let Some(address) = &address
-            && !address.starts_with(SOCKET)
-        {
-            trust(&session.home.server(address)?, certificates)?;
+        if let (Some(address), Some(certificate)) = (&address, &session.global.trust) {
+            session.home.server(address)?.trust(certificate)?;
         }
         settings.cache = address;
         session.home.save_settings(&settings)?;
@@ -195,46 +193,145 @@ pub fn cache(
     Ok(Report::new(&json!({ "cache": settings.cache }), text)?)
 }
 
-pub fn agent(
-    session: &Session,
-    mut spec: Value,
-    into: &Path,
-    ttl_seconds: Option<u64>,
-    everywhere: bool,
-) -> Done<Report> {
-    session.for_real("agent")?;
-    let server = session.default_server()?;
-    let client = session.signed_in(&server)?;
-    let limits = if everywhere {
-        json!({})
-    } else {
-        let (org, repo) = session.repo_place()?;
-        json!({ "org": org, "repo": repo })
-    };
-    let into = session.dir()?.join(into);
-    let place = AgentHome::create(&into)?;
-    let public_key = json!(place.key()?.public_key());
-    spec["signing_key"] = public_key.clone();
-    let mut input = json!({ "agent": spec, "limits": limits, "bound_key": public_key });
-    if let Some(seconds) = ttl_seconds {
+pub struct NewAgent {
+    pub name: String,
+    pub into: PathBuf,
+    pub paths: Vec<String>,
+    pub allow: Vec<String>,
+    pub model: Option<String>,
+    pub harness: Option<String>,
+    pub ttl_seconds: Option<u64>,
+    pub everywhere: bool,
+}
+
+struct Workplace {
+    server: String,
+    client: Arc<Client>,
+    place: Option<(String, String)>,
+    paths: Vec<RepoPath>,
+    dir: PathBuf,
+}
+
+impl NewAgent {
+    fn workplace(&self, session: &Session) -> Done<Workplace> {
+        session.for_real("agent")?;
+        let dir = session.dir()?.join(&self.into);
+        if std::fs::read_dir(&dir).is_ok_and(|mut held| held.next().is_some()) {
+            return Err(CliError::Failed(format!("{} is not empty", dir.display())));
+        }
+        let server = session.default_server()?;
+        Ok(Workplace {
+            client: session.signed_in(&server)?,
+            place: if self.everywhere { None } else { Some(session.repo_place()?) },
+            paths: self.paths.iter().map(RepoPath::new).collect::<Result<_, _>>()?,
+            server,
+            dir,
+        })
+    }
+
+    fn permissions(&self, own: Permissions) -> Done<Permissions> {
+        if self.allow.is_empty() {
+            return Ok(own.intersect(Role::Write.permissions()));
+        }
+        self.allow.iter().try_fold(Permissions::NONE, |sum, name| match Permissions::parse(name) {
+            Some(one) => Ok(sum.union(one)),
+            None => usage(format!("there is no permission '{name}'; there is {}", Permissions::all())),
+        })
+    }
+}
+
+impl Workplace {
+    fn limits(&self) -> Value {
+        let mut limits = json!({ "write_paths": self.paths });
+        if let Some((org, repo)) = &self.place {
+            limits["org"] = json!(org);
+            limits["repo"] = json!(repo);
+        }
+        limits
+    }
+
+    fn describe(&self, permissions: Permissions) -> String {
+        let place = match &self.place {
+            Some((org, repo)) => format!("{org}/{repo}"),
+            None => "everything you can reach".to_string(),
+        };
+        let paths: Vec<String> = self.paths.iter().map(ToString::to_string).collect();
+        let paths = if paths.is_empty() { "anything".to_string() } else { paths.join(", ") };
+        format!(
+            "  in           {place}\n  may          {permissions}\n  may change   {paths}\n  \
+             run it with  OAK_HOME={}",
+            self.dir.display()
+        )
+    }
+}
+
+pub fn agent(session: &Session, wanted: NewAgent) -> Done<Report> {
+    let place = wanted.workplace(session)?;
+    let me: WhoAmI = session.wait(place.client.ask("account.show", json!({})))?;
+    let permissions = wanted.permissions(me.permissions)?;
+    let key = HybridKeypair::generate()?;
+    let mut limits = place.limits();
+    limits["permissions"] = json!(permissions);
+    let mut input = json!({
+        "agent": {
+            "name": wanted.name,
+            "model_id": wanted.model,
+            "harness_id": wanted.harness,
+            "signing_key": key.public_key(),
+        },
+        "limits": limits,
+        "bound_key": key.public_key(),
+    });
+    if let Some(seconds) = wanted.ttl_seconds {
         input["ttl_seconds"] = json!(seconds);
     }
-    let made: IssuedToken = session.wait(client.ask("token.create", input))?;
-    place.save_token(&made.token)?;
-    let (key, token) = (place.key_path(), place.token_path());
-    let text = format!(
-        "{} may work for {}; it uses\n  OAK_KEY_FILE={}\n  OAK_TOKEN=\"$(cat {})\"",
+    let asked_at = now_ns();
+    let made: IssuedToken = session.wait(place.client.ask("token.create", input))?;
+    let home = session.home.for_agent(&place.dir, &place.server, &made.actor)?;
+    home.save_agent(&key, &made.token)?;
+    let mut text = format!(
+        "{} may work for {}\n{}",
         made.actor,
         text::how_long_until(made.expires_at_ns),
-        key.display(),
-        token.display()
+        place.describe(permissions)
     );
+    let given = u64::try_from(made.expires_at_ns.saturating_sub(asked_at)).unwrap_or(0) / 1_000_000_000;
+    if wanted.ttl_seconds.is_some_and(|asked| given + 60 < asked) {
+        text.push_str(
+            "\nthat is less than you asked for: it can't work longer than your own session; \
+             '--lasting' makes an account that stays",
+        );
+    }
     let result = json!({
         "agent": made.actor,
         "token_id": made.token_id,
         "expires_at_ns": made.expires_at_ns,
-        "key_file": key,
-        "token_file": token,
+        "permissions": permissions,
+        "write_paths": place.paths,
+        "home": place.dir,
     });
-    Ok(Report::new(&result, text)?.then(format!("oak commit --helper {}", into.display())))
+    Ok(Report::new(&result, text)?.then(format!("oak commit --helper {}", place.dir.display())))
+}
+
+pub fn service(session: &Session, wanted: NewAgent) -> Done<Report> {
+    let place = wanted.workplace(session)?;
+    let (org, repo) = session.repo_place()?;
+    let key = HybridKeypair::generate()?;
+    let input = json!({
+        "org": org,
+        "name": wanted.name,
+        "public_key": key.public_key(),
+        "role": Role::Write,
+        "limits": { "repo": repo, "write_paths": place.paths },
+    });
+    let made: Value = session.wait(place.client.ask("service_account.create", input))?;
+    let name = made.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let home = session.home.for_agent(&place.dir, &place.server, &name)?;
+    home.save_service(&place.server, &name, &key)?;
+    let text = format!(
+        "{name} may work until someone removes it\n{}",
+        place.describe(Role::Write.permissions())
+    );
+    let result = json!({ "account": name, "write_paths": place.paths, "home": place.dir });
+    Ok(Report::new(&result, text)?.then(format!("oak service-account remove {name} --org {org}")))
 }

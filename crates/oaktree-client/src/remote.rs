@@ -1,4 +1,4 @@
-use crate::{Client, ClientError};
+use crate::{Client, ClientError, Options};
 use oaktree_core::RepoPath;
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{DirEntry, DirectoryNode};
@@ -82,12 +82,22 @@ impl Remote {
         self.runtime.block_on(work)
     }
 
-    pub fn ask<T: DeserializeOwned>(&self, name: &str, mut input: Value) -> Result<T, ClientError> {
+    pub fn ask<T: DeserializeOwned>(&self, name: &str, input: Value) -> Result<T, ClientError> {
+        self.try_out(name, input, false)
+    }
+
+    pub fn try_out<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        mut input: Value,
+        dry_run: bool,
+    ) -> Result<T, ClientError> {
         if let Some(fields) = input.as_object_mut() {
             fields.insert("org".to_string(), json!(self.org));
             fields.insert("repo".to_string(), json!(self.repo));
         }
-        self.wait(self.client.ask(name, input))
+        let answer = self.wait(self.client.call(name, input, &Options { dry_run }))?;
+        Ok(serde_json::from_value(answer)?)
     }
 
     pub fn history(

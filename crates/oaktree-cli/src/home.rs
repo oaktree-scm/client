@@ -1,5 +1,6 @@
 use crate::error::{At, CliError, Done};
 use oaktree_auth::{CapabilityToken, IssuedToken};
+use oaktree_client::SOCKET;
 use oaktree_core::Contribution;
 use oaktree_crypto::{HybridKeypair, TrustedRoots};
 use oaktree_storage::write_private_file;
@@ -39,6 +40,7 @@ pub struct Home {
     dir: PathBuf,
 }
 
+#[derive(Clone)]
 pub struct ServerHome {
     dir: PathBuf,
 }
@@ -91,6 +93,45 @@ impl Home {
         private_dir(&self.dir)?;
         let text = toml::to_string(settings).map_err(|error| CliError::Failed(error.to_string()))?;
         Ok(write_private_file(&self.dir.join(SETTINGS), text.as_bytes())?)
+    }
+
+    pub fn agent(&self, server: &str) -> Done<Option<(String, Arc<HybridKeypair>)>> {
+        let Some(token) = read_if_there(&self.dir.join(TOKEN))? else {
+            return Ok(None);
+        };
+        let token = String::from_utf8_lossy(&token).trim().to_string();
+        let is_for_it = self.settings()?.server.as_deref() == Some(server);
+        Ok(read_key(&self.dir.join(KEY))?.filter(|_| is_for_it).map(|key| (token, key)))
+    }
+
+    pub fn for_agent(&self, dir: &Path, server: &str, name: &str) -> Done<Self> {
+        let home = Self { dir: dir.to_path_buf() };
+        home.save_settings(&Settings {
+            name: Some(name.to_string()),
+            server: Some(server.to_string()),
+            cache: self.settings()?.cache,
+        })?;
+        let cache = self.settings()?.cache.filter(|cache| !cache.starts_with(SOCKET));
+        for address in std::iter::once(server).chain(cache.as_deref()) {
+            if let Some(roots) = read_if_there(&self.server(address)?.dir.join(ROOTS))? {
+                home.server(address)?.write(ROOTS, &roots)?;
+            }
+        }
+        Ok(home)
+    }
+
+    pub fn save_agent(&self, key: &HybridKeypair, token: &str) -> Done<()> {
+        write_private_file(&self.dir.join(KEY), key.to_hex().as_bytes())?;
+        Ok(write_private_file(&self.dir.join(TOKEN), token.as_bytes())?)
+    }
+
+    pub fn save_service(&self, server: &str, name: &str, key: &HybridKeypair) -> Done<()> {
+        let place = self.server(server)?;
+        place.write(KEY, key.to_hex().as_bytes())?;
+        place.save_account(&Account {
+            server: server.to_string(),
+            name: name.to_string(),
+        })
     }
 
     pub fn server(&self, address: &str) -> Done<ServerHome> {
@@ -177,42 +218,9 @@ impl ServerHome {
     }
 }
 
-pub struct AgentHome {
-    dir: PathBuf,
-}
-
-impl AgentHome {
-    pub fn create(dir: &Path) -> Done<Self> {
-        let place = Self { dir: dir.to_path_buf() };
-        if place.key_path().exists() {
-            return Err(CliError::Failed(format!("{} already holds an agent", dir.display())));
-        }
-        private_dir(dir)?;
-        write_private_file(&place.key_path(), HybridKeypair::generate()?.to_hex().as_bytes())?;
-        Ok(place)
-    }
-
-    pub fn key_path(&self) -> PathBuf {
-        self.dir.join(KEY)
-    }
-
-    pub fn token_path(&self) -> PathBuf {
-        self.dir.join(TOKEN)
-    }
-
-    pub fn key(&self) -> Done<Arc<HybridKeypair>> {
-        let path = self.key_path();
-        read_key(&path)?.ok_or_else(|| CliError::Failed(format!("{} is missing", path.display())))
-    }
-
-    pub fn save_token(&self, token: &str) -> Done<()> {
-        Ok(write_private_file(&self.token_path(), token.as_bytes())?)
-    }
-}
-
 pub fn helper(dir: &Path) -> Done<Helper> {
-    let place = AgentHome { dir: dir.to_path_buf() };
-    let path = place.token_path();
+    let path = dir.join(TOKEN);
+    let missing = || CliError::Failed(format!("{} is missing", dir.join(KEY).display()));
     let claims = CapabilityToken::decode_unverified(fs::read_to_string(&path).at(&path)?.trim())?.claims;
     let not_an_agent = || CliError::Failed(format!("{} is not an agent's token", path.display()));
     let agent = claims.agent.ok_or_else(not_an_agent)?;
@@ -224,6 +232,6 @@ pub fn helper(dir: &Path) -> Done<Helper> {
             model_id: agent.model_id,
             harness_id: agent.harness_id,
         },
-        key: place.key()?,
+        key: read_key(&dir.join(KEY))?.ok_or_else(missing)?,
     })
 }

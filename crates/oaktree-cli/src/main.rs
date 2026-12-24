@@ -31,6 +31,7 @@ fn with_options(global: Global, words: &[String]) -> Global {
         server: also.server.or(global.server),
         repo: also.repo.or(global.repo),
         dir: global.dir,
+        trust: also.trust.or(global.trust),
     }
 }
 
@@ -40,6 +41,7 @@ fn execute(global: Global, command: Command) -> Done<Report> {
     let saved = session.save_sessions();
     let report = done?;
     saved?;
+    session.keep_trust()?;
     Ok(report)
 }
 

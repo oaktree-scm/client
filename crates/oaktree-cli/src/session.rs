@@ -33,6 +33,7 @@ pub struct Session {
     pub may_stream: bool,
     runtime: Runtime,
     open: RefCell<Vec<(String, Connection)>>,
+    trusted: RefCell<Vec<ServerHome>>,
 }
 
 pub struct Desk {
@@ -80,6 +81,7 @@ impl Session {
             may_stream,
             runtime,
             open: RefCell::new(Vec::new()),
+            trusted: RefCell::new(Vec::new()),
         })
     }
 
@@ -131,6 +133,13 @@ impl Session {
             return Ok(Some(Who {
                 name: CapabilityToken::decode_unverified(&token)?.claims.actor,
                 key,
+                token: Some(token),
+            }));
+        }
+        if let Some((token, key)) = self.home.agent(server)? {
+            return Ok(Some(Who {
+                name: CapabilityToken::decode_unverified(&token)?.claims.actor,
+                key: Some(key),
                 token: Some(token),
             }));
         }
@@ -186,8 +195,24 @@ impl Session {
             Some("h3") => Transport::Http3,
             Some(other) => return usage(format!("OAK_TRANSPORT is h2 or h3, not '{other}'")),
         };
+        let roots = match &self.global.trust {
+            Some(certificate) => {
+                self.trusted.borrow_mut().push(home.clone());
+                TrustedRoots::from_pem(&std::fs::read(certificate).at(certificate)?)?
+            }
+            None => home.roots()?,
+        };
         let _inside = self.runtime.enter();
-        Ok(Client::new(server, &home.roots()?, transport, identity)?)
+        Ok(Client::new(server, &roots, transport, identity)?)
+    }
+
+    pub fn keep_trust(&self) -> Done<()> {
+        if let Some(certificate) = &self.global.trust {
+            for home in self.trusted.borrow_mut().drain(..) {
+                home.trust(certificate)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn signed_in(&self, server: &str) -> Done<Arc<Client>> {
@@ -283,7 +308,10 @@ impl Session {
         }
         let who = match &ws.config().remote {
             Some(address) => self.who(&address.server)?,
-            None => None,
+            None => match self.default_server() {
+                Ok(server) => self.who(&server)?,
+                Err(_) => None,
+            },
         };
         if let Some(who) = &who
             && who.name != ws.config().author

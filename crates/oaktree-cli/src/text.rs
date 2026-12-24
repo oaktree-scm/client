@@ -3,6 +3,8 @@ use oaktree_core::{DiffLineKind, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::BlameArtifact;
 use oaktree_merge::PathConflict;
+use oaktree_platform::browse::{FileDiff, FileStatus};
+use oaktree_platform::landing::LandReport;
 use oaktree_workspace::{
     ChangesetSummary, IntegrationReport, IntegrationResult, WorkspaceDiffFile, WorkspaceStatus,
 };
@@ -99,10 +101,14 @@ pub fn diff(changes: &[WorkspaceDiffFile]) -> String {
             out.push_str("binary file\n");
         }
         for hunk in &file.hunks {
+            let start = |line: usize, count: usize| if count == 0 { line.saturating_sub(1) } else { line };
             let _ = writeln!(
                 out,
                 "@@ -{},{} +{},{} @@",
-                hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+                start(hunk.old_start, hunk.old_lines),
+                hunk.old_lines,
+                start(hunk.new_start, hunk.new_lines),
+                hunk.new_lines
             );
             for line in &hunk.lines {
                 let sign = match line.kind {
@@ -208,6 +214,50 @@ pub fn outcome(verb: &str, report: &IntegrationReport) -> String {
     }
 }
 
+pub fn landing(report: &LandReport, branch: &str, count: usize) -> String {
+    let count = plural(count, "change");
+    match report {
+        LandReport::Landed { receipt } => {
+            format!("landed {count} on {branch}; now at {}", short(&receipt.landed_changeset_id))
+        }
+        LandReport::AlreadyLanded { .. } => format!("{count} had already landed on {branch}"),
+        LandReport::Ready {
+            needs_rebase,
+            files_changed,
+            ..
+        } => {
+            let how = if *needs_rebase { ", on top of what landed since" } else { "" };
+            format!("{count} can land on {branch}{how}: {}", plural(*files_changed, "file"))
+        }
+        LandReport::Conflicted { conflicts: found, reason, .. } => {
+            let reason = reason.as_deref().unwrap_or_default();
+            format!("{count} can't land on {branch} yet\n{}{reason}", conflicts(found))
+        }
+    }
+}
+
+pub fn file_diffs(changes: Vec<FileDiff>) -> String {
+    let shown: Vec<WorkspaceDiffFile> = changes
+        .into_iter()
+        .map(|change| {
+            let status = match (change.status, &change.copied) {
+                (_, Some(from)) if from.moved => format!("moved from {} to", from.source),
+                (_, Some(from)) => format!("copied from {} to", from.source),
+                (FileStatus::Added, None) => "added".to_string(),
+                (FileStatus::Modified, None) => "modified".to_string(),
+                (FileStatus::Deleted, None) => "deleted".to_string(),
+            };
+            WorkspaceDiffFile {
+                path: change.path,
+                status,
+                binary: change.binary_or_large,
+                hunks: change.hunks,
+            }
+        })
+        .collect();
+    if shown.is_empty() { "no differences\n".to_string() } else { diff(&shown) }
+}
+
 fn is_plain(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().all(|item| !item.is_object() && !item.is_array()),
@@ -245,7 +295,7 @@ fn write_fields(out: &mut String, depth: usize, value: &Value) {
     };
     for (name, value) in fields {
         let label = name.strip_suffix("_ns").unwrap_or(name).replace('_', " ");
-        if value.is_null() || value.as_str() == Some("") {
+        if value.is_null() || value.as_str() == Some("") || name.ends_with("signature") {
             continue;
         }
         if is_plain(value) {

@@ -1,8 +1,6 @@
 use super::integrated;
 use super::mounting::prepare;
-use crate::args::Trust;
 use crate::error::{CliError, Done, usage};
-use crate::home::ServerHome;
 use crate::output::{Exit, Report, print_line, printable};
 use crate::session::{Session, Who};
 use crate::text;
@@ -43,17 +41,13 @@ fn parse_address(session: &Session, address: &str) -> Done<Address> {
     }
 }
 
-pub fn trust(home: &ServerHome, trust: &Trust) -> Done<()> {
-    match &trust.trust {
-        Some(certificate) => home.trust(certificate),
-        None => Ok(()),
-    }
-}
-
 fn describe(session: &Session, address: &Address) -> Done<Repo> {
     let client = session.client(&address.server)?;
     let input = json!({ "org": address.org, "repo": address.repo });
-    session.wait(client.ask("repo.get", input))
+    session.wait(client.ask("repo.get", input)).map_err(|error| match error.status() {
+        Some(404) => error.advise("someone may have invited you: oak invitation list"),
+        _ => error,
+    })
 }
 
 fn remote_address(address: Address, repo: Repo) -> RemoteAddress {
@@ -76,12 +70,11 @@ pub fn clone(
     into: Option<PathBuf>,
     branch: Option<String>,
     files: Files<'_>,
-    certificates: &Trust,
 ) -> Done<Report> {
     session.for_real("clone")?;
     let address = parse_address(session, address)?;
-    trust(&session.home.server(&address.server)?, certificates)?;
     let repo = describe(session, &address)?;
+    session.keep_trust()?;
     let remote = session.remote(&address.server, &address.org, &address.repo)?;
     let root = session.dir()?.join(into.unwrap_or_else(|| PathBuf::from(&address.repo)));
     if !root.join(".oak").exists()
@@ -145,7 +138,12 @@ pub fn connect(
         let options = Options {
             dry_run: session.global.dry_run,
         };
-        let made = session.wait(client.call("repo.create", Value::Object(input), &options))?;
+        let made = session
+            .wait(client.call("repo.create", Value::Object(input), &options))
+            .map_err(|error| match error.status() {
+                Some(404) => error.advise(format!("oak org create {}", address.org)),
+                _ => error,
+            })?;
         serde_json::from_value(made)?
     } else {
         describe(session, &address)?
@@ -205,45 +203,14 @@ pub fn land(session: &Session, onto: Option<String>) -> Done<Report> {
     must_sign(session, remote.client().address(), desk.who.as_ref())?;
     let (ws, act) = desk.split();
     let landed = ws.land(&remote, onto.as_deref(), act)?;
-    let count = text::plural(landed.changes.len(), "change");
-    let branch = text::branch(&landed.branch).to_string();
+    let shown = text::landing(&landed.report, text::branch(&landed.branch), landed.changes.len());
+    let report = Report::new(&landed, shown)?;
     let report = match &landed.report {
-        LandReport::Landed { receipt } => {
-            let text = format!(
-                "landed {count} on {branch}; now at {}",
-                text::short(&receipt.landed_changeset_id)
-            );
-            let report = Report::new(&landed, text)?;
-            if landed.updated_files { report } else { report.then("oak sync") }
-        }
-        LandReport::AlreadyLanded { .. } => {
-            Report::new(&landed, format!("{count} had already landed on {branch}"))?
-        }
-        LandReport::Ready { .. } => Report::new(&landed, format!("land {count} on {branch}"))?,
-        LandReport::Conflicted { conflicts, reason, .. } => {
-            let mut text = format!("{count} can't land on {branch} yet\n{}", text::conflicts(conflicts));
-            if let Some(reason) = reason {
-                text.push_str(reason);
-            }
-            Report::new(&landed, text)?.exiting(Exit::NeedsAction).then("oak sync")
-        }
+        LandReport::Landed { .. } if !landed.updated_files => report.then("oak sync"),
+        LandReport::Conflicted { .. } => report.exiting(Exit::NeedsAction).then("oak sync"),
+        _ => report,
     };
     Ok(desk.finish(session, report))
-}
-
-pub fn share(session: &Session) -> Done<Report> {
-    let mut desk = session.desk()?;
-    let remote = desk.connected()?;
-    must_sign(session, remote.client().address(), desk.who.as_ref())?;
-    let (ws, act) = desk.split();
-    let (branch, changes, uploaded) = ws.share(&remote, act)?;
-    let text = format!(
-        "uploaded {} ({})",
-        text::plural(changes.len(), "change"),
-        text::plural(usize::try_from(uploaded).unwrap_or(usize::MAX), "object")
-    );
-    let result = json!({ "branch": branch, "changes": changes, "uploaded_objects": uploaded });
-    Ok(desk.finish(session, Report::new(&result, text)?.then("oak propose")))
 }
 
 pub struct Proposal {
@@ -291,21 +258,15 @@ pub fn propose(session: &Session, wanted: Proposal) -> Done<Report> {
             "review.create"
         }
     };
-    if act_is_dry(session) {
-        let text = format!("{operation} with {}", text::plural(changes.len(), "change"));
-        return Ok(desk.finish(session, Report::new(&input, text)?));
-    }
-    let review: Review = remote.ask(operation, Value::Object(input))?;
+    let dry_run = session.global.dry_run;
+    let review: Review = remote.try_out(operation, Value::Object(input), dry_run)?;
     let version = review.iterations.len();
     let text = format!("review {} '{}', version {version}", review.number, review.title);
     let number = review.number;
-    Ok(Report::new(&review, text)?
+    let report = Report::new(&review, text)?
         .then(format!("oak review get {number}"))
-        .then(format!("oak propose --review {number}")))
-}
-
-fn act_is_dry(session: &Session) -> bool {
-    session.global.dry_run
+        .then(format!("oak propose --review {number}"));
+    Ok(desk.finish(session, report))
 }
 
 fn event_line(event: &Value) -> String {

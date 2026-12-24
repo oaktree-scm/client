@@ -1,22 +1,28 @@
 use crate::args::Cli;
 use crate::error::{CliError, Done, usage};
-use crate::output::Report;
+use crate::guide::stem;
+use crate::output::{Exit, Report};
 use crate::session::Session;
 use crate::text;
 use clap::CommandFactory;
-use oaktree_client::Options;
+use oaktree_client::{Client, Options};
+use oaktree_crypto::ObjectId;
+use oaktree_platform::landing::LandReport;
 use oaktree_platform::operation::{Entry, add_text_argument};
 use oaktree_platform::registry;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::io::Read;
+use std::path::PathBuf;
 
-#[cfg(test)]
 const RESERVED: &[&str] = &["json", "dry-run", "server", "dir", "help"];
+const TAKEN_ELSEWHERE: &[&str] = &["org", "repo", "trust", "input"];
+const ID_PATTERN: &str = "^[0-9a-f]{64}$";
 
 const OTHER_WORDS: &[(&str, &str)] = &[
-    ("push", "oak land, or oak share to only upload"),
+    ("push", "oak land"),
+    ("share", "oak propose --draft, so that others can look, or oak land --onto <branch>"),
     ("publish", "oak land"),
     ("submit", "oak propose"),
     ("pull", "oak sync"),
@@ -95,6 +101,61 @@ fn fields(schema: &Value) -> impl Iterator<Item = (&String, &Value)> {
     schema.get("properties").and_then(Value::as_object).into_iter().flatten()
 }
 
+struct Slot<'a> {
+    parent: Option<&'a str>,
+    name: &'a str,
+    field: &'a Value,
+    flag: String,
+}
+
+fn target<'a>(schema: &'a Value, field: &'a Value) -> &'a Value {
+    if let Some(name) = field.get("$ref").and_then(Value::as_str) {
+        let held = schema.pointer("/$defs").and_then(|defs| defs.get(name.trim_start_matches("#/$defs/")));
+        return held.map_or(field, |held| target(schema, held));
+    }
+    let options = ["anyOf", "oneOf"].into_iter().find_map(|name| field.get(name)?.as_array());
+    let real: Vec<&Value> = options
+        .into_iter()
+        .flatten()
+        .filter(|option| option.get("type").and_then(Value::as_str) != Some("null"))
+        .collect();
+    match real.as_slice() {
+        [one] => target(schema, one),
+        _ => field,
+    }
+}
+
+fn parts<'a>(schema: &'a Value, field: &'a Value) -> impl Iterator<Item = (&'a String, &'a Value)> {
+    fields(target(schema, field))
+}
+
+fn slots(schema: &Value) -> Vec<Slot<'_>> {
+    let outer = || fields(schema);
+    let is_shared = |name: &str| {
+        let holders = outer().filter(|(_, field)| parts(schema, field).any(|(part, _)| part == name));
+        holders.count() > 1
+            || outer().any(|(own, _)| own == name)
+            || RESERVED.contains(&dashed(name).as_str())
+            || TAKEN_ELSEWHERE.contains(&name)
+    };
+    let mut slots = Vec::new();
+    for (name, field) in outer() {
+        slots.push(Slot {
+            parent: None,
+            name,
+            field,
+            flag: dashed(name),
+        });
+        slots.extend(parts(schema, field).map(|(part, inner)| Slot {
+            parent: Some(name),
+            name: part,
+            field: inner,
+            flag: if is_shared(part) { dashed(&format!("{name}_{part}")) } else { dashed(part) },
+        }));
+    }
+    slots
+}
+
 fn positionals<'a>(entry: &Entry, schema: &'a Value) -> Vec<&'a str> {
     let in_path: Vec<&str> = entry.spec.path_parameters().collect();
     let is_place = |name: &&str| matches!(*name, "org" | "repo");
@@ -104,7 +165,11 @@ fn positionals<'a>(entry: &Entry, schema: &'a Value) -> Vec<&'a str> {
         .filter_map(|name| needed.iter().find(|one| *one == name).copied())
         .filter(|name| !is_place(name))
         .collect();
-    order.extend(needed.iter().filter(|name| !in_path.contains(name) && !is_place(name)));
+    let has_parts = |name: &str| {
+        fields(schema).any(|(own, field)| own == name && parts(schema, field).next().is_some())
+    };
+    let rest = needed.iter().filter(|name| !in_path.contains(name) && !is_place(name));
+    order.extend(rest.filter(|name| !has_parts(name)));
     order
 }
 
@@ -158,18 +223,24 @@ pub fn help(entry: &Entry) -> String {
     }
     out.push_str(" [options]\n\nInput:\n");
     let needed = required(&schema);
-    for (name, field) in fields(&schema) {
-        let is_place = matches!(name.as_str(), "org" | "repo");
+    for slot in slots(&schema) {
+        let (name, field) = (slot.name, slot.field);
+        let is_place = slot.parent.is_none() && matches!(name, "org" | "repo");
         let kind = type_name(&schema, field);
         let mut note = field.get("description").and_then(Value::as_str).unwrap_or_default().to_string();
         if is_place {
             note = "taken from this workspace or --repo <org>/<repo>".to_string();
-        } else if needed.contains(&name.as_str()) {
+        } else if slot.parent.is_none() && needed.contains(&name) {
             note = if note.is_empty() { "needed".to_string() } else { format!("needed; {note}") };
         }
-        let _ = writeln!(out, "  --{} <{kind}>", dashed(name));
+        if slot.parent.is_none() && parts(&schema, field).next().is_some() {
+            let more = "all of it as JSON, or its parts with the options below";
+            note = if note.is_empty() { more.to_string() } else { format!("{note}; {more}") };
+        }
+        let margin = if slot.parent.is_some() { "    " } else { "  " };
+        let _ = writeln!(out, "{margin}--{} <{kind}>", slot.flag);
         if !note.is_empty() {
-            let _ = writeln!(out, "        {note}");
+            let _ = writeln!(out, "{margin}      {note}");
         }
     }
     out.push_str("\nAlso: --<name>-file <path> reads that value from a file ('-' is standard input),\n");
@@ -210,10 +281,20 @@ pub struct Parsed {
     pub dry_run: bool,
     pub server: Option<String>,
     pub repo: Option<String>,
+    pub trust: Option<PathBuf>,
 }
 
-fn is_switch(schema: &Value, name: &str) -> bool {
-    fields(schema).any(|(field, about)| field == name && type_name(schema, about) == "boolean")
+fn put(schema: &Value, input: &mut Map<String, Value>, slot: &Slot<'_>, text: &str) -> Done<()> {
+    let Some(parent) = slot.parent else {
+        return Ok(add_text_argument(schema, input, slot.name, text)?);
+    };
+    let mut own = Map::new();
+    own.insert("$defs".to_string(), schema.get("$defs").cloned().unwrap_or_default());
+    own.insert("properties".to_string(), json!({ slot.name: slot.field }));
+    match input.entry(parent).or_insert_with(|| json!({})) {
+        Value::Object(into) => Ok(add_text_argument(&Value::Object(own), into, slot.name, text)?),
+        _ => usage(format!("give --{} or its parts, not both", dashed(parent))),
+    }
 }
 
 pub fn parse(entry: &Entry, words: &[String]) -> Done<Parsed> {
@@ -221,6 +302,8 @@ pub fn parse(entry: &Entry, words: &[String]) -> Done<Parsed> {
     let has = |name: &str| fields(&schema).any(|(field, _)| field == name);
     let in_repo = has("repo") && entry.spec.path_parameters().any(|name| name == "repo");
     let order = positionals(entry, &schema);
+    let slots = slots(&schema);
+    let slot_of = |flag: &str| slots.iter().find(|slot| slot.flag == flag);
     let mut open = order.iter();
     let mut parsed = Parsed::default();
     let mut words = words.iter().peekable();
@@ -245,7 +328,6 @@ pub fn parse(entry: &Entry, words: &[String]) -> Done<Parsed> {
             Some((name, value)) => (name, Some(value.to_string())),
             None => (option, None),
         };
-        let field = name.replace('-', "_");
         let mut value = |given: Option<String>| {
             given
                 .or_else(|| words.next().cloned())
@@ -256,6 +338,7 @@ pub fn parse(entry: &Entry, words: &[String]) -> Done<Parsed> {
             "json" => parsed.json = true,
             "dry-run" => parsed.dry_run = true,
             "server" if !has("server") => parsed.server = Some(value(given)?),
+            "trust" if !has("trust") => parsed.trust = Some(PathBuf::from(value(given)?)),
             "repo" if in_repo || !has("repo") => parsed.repo = Some(value(given)?),
             "input" if !has("input") => {
                 let text = value(given)?;
@@ -265,8 +348,10 @@ pub fn parse(entry: &Entry, words: &[String]) -> Done<Parsed> {
                     _ => return usage("--input takes a JSON object"),
                 }
             }
-            _ if has(&field) => {
-                let text = if is_switch(&schema, &field) && given.is_none() {
+            _ if slot_of(&dashed(name)).is_some() => {
+                let Some(slot) = slot_of(&dashed(name)) else { continue };
+                let is_switch = type_name(&schema, slot.field) == "boolean";
+                let text = if is_switch && given.is_none() {
                     match words.next_if(|next| matches!(next.as_str(), "true" | "false")) {
                         Some(said) => said.clone(),
                         None => "true".to_string(),
@@ -274,16 +359,15 @@ pub fn parse(entry: &Entry, words: &[String]) -> Done<Parsed> {
                 } else {
                     value(given)?
                 };
-                add_text_argument(&schema, &mut parsed.input, &field, &text)?;
+                put(&schema, &mut parsed.input, slot, &text)?;
             }
-            _ => match field.strip_suffix("_file").filter(|field| has(field)) {
-                Some(field) => {
+            _ => match dashed(name).strip_suffix("-file").and_then(slot_of) {
+                Some(slot) => {
                     let text = read_text(&value(given)?)?;
-                    add_text_argument(&schema, &mut parsed.input, field, &text)?;
+                    put(&schema, &mut parsed.input, slot, &text)?;
                 }
                 None => {
-                    let names: Vec<String> = fields(&schema).map(|(name, _)| dashed(name)).collect();
-                    let near = closest(name, names.iter().map(String::as_str))
+                    let near = closest(name, slots.iter().map(|slot| slot.flag.as_str()))
                         .map(|near| format!("; did you mean --{near}?"))
                         .unwrap_or_default();
                     return usage(format!("there is no --{name}{near}"));
@@ -315,6 +399,46 @@ fn add_place(session: &Session, entry: &Entry, input: &mut Map<String, Value>) -
     Ok(())
 }
 
+fn is_id(schema: &Value, field: &Value) -> bool {
+    target(schema, field).get("pattern").and_then(Value::as_str) == Some(ID_PATTERN)
+}
+
+fn complete_ids(client: &Client, session: &Session, schema: &Value, input: &mut Map<String, Value>) -> Done<()> {
+    let (Some(org), Some(repo)) = (input.get("org").cloned(), input.get("repo").cloned()) else {
+        return Ok(());
+    };
+    let complete = |held: &mut Value| -> Done<()> {
+        let Some(short) = held.as_str().filter(|text| text.parse::<ObjectId>().is_err()) else {
+            return Ok(());
+        };
+        let ask = json!({ "org": org, "repo": repo, "revision": short });
+        match session.wait(client.call("ref.get", ask, &Options::default())) {
+            Ok(id) => *held = id,
+            Err(error) if matches!(error.status(), Some(400 | 404)) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    };
+    for (name, field) in fields(schema) {
+        let field = target(schema, field);
+        match (input.get_mut(name), field.get("items")) {
+            (Some(Value::Array(held)), Some(one)) if is_id(schema, one) => {
+                held.iter_mut().try_for_each(&complete)?;
+            }
+            (Some(held), _) if is_id(schema, field) => complete(held)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn shown(name: &str, answer: &Value) -> Done<String> {
+    if matches!(name, "review.diff" | "change.diff") {
+        return Ok(text::file_diffs(serde_json::from_value(answer.clone())?));
+    }
+    Ok(text::value(answer))
+}
+
 pub fn call(session: &Session, entry: &Entry, mut input: Map<String, Value>) -> Done<Report> {
     add_place(session, entry, &mut input)?;
     let schema = entry.input_schema();
@@ -332,11 +456,12 @@ pub fn call(session: &Session, entry: &Entry, mut input: Map<String, Value>) -> 
     }
     let server = session.default_server()?;
     let client = session.client(&server)?;
+    complete_ids(&client, session, &schema, &mut input)?;
     let options = Options {
         dry_run: session.global.dry_run,
     };
     let answer = session.wait(client.call(entry.spec.name, Value::Object(input), &options))?;
-    let mut shown = text::value(&answer);
+    let mut shown = shown(entry.spec.name, &answer)?;
     if options.dry_run && !entry.spec.reads() {
         shown.insert_str(0, "dry run, nothing changed:\n");
     }
@@ -354,6 +479,20 @@ pub fn call(session: &Session, entry: &Entry, mut input: Map<String, Value>) -> 
 
 fn next_steps(name: &str, report: Report) -> Report {
     let of = |field: &str| report.result.pointer(field).cloned().unwrap_or_default();
+    if let Ok(landing) = serde_json::from_value::<LandReport>(report.result.clone()) {
+        let (branch, count) = match &landing {
+            LandReport::Landed { receipt } => (receipt.target_ref.clone(), receipt.landed_stack.len()),
+            LandReport::AlreadyLanded { changes } => ("the branch".to_string(), changes.len()),
+            _ => ("the branch".to_string(), 1),
+        };
+        let is_stuck = matches!(landing, LandReport::Conflicted { .. });
+        let report = Report {
+            text: text::landing(&landing, text::branch(&branch), count),
+            exit: if is_stuck { Exit::NeedsAction } else { Exit::Fine },
+            ..report
+        };
+        return report.then("oak sync");
+    }
     match name {
         "review.get" if of("/review/state") == "open" => {
             let number = of("/review/number");
@@ -362,6 +501,14 @@ fn next_steps(name: &str, report: Report) -> Report {
                 .and_then(|all| all.last()?.pointer("/changes")?.as_array()?.last()?.as_str())
                 .map(str::to_string)
                 .unwrap_or_default();
+            let waiting = of("/open_comments").as_u64().unwrap_or(0);
+            let report = if waiting > 0 {
+                report
+                    .then(format!("oak review list-comments {number}"))
+                    .then(format!("oak review resolve-comment {number} <id>"))
+            } else {
+                report
+            };
             report
                 .then(format!("oak review diff {number}"))
                 .then(format!("oak review verdict {number} approve {newest}"))
@@ -373,6 +520,26 @@ fn next_steps(name: &str, report: Report) -> Report {
         }
         _ => report,
     }
+}
+
+fn meant(noun: &str, verb: &str) -> Option<String> {
+    let known: Vec<String> = registry::entries()
+        .iter()
+        .filter(|entry| entry.spec.name.split_once('.').is_some_and(|(own, _)| dashed(own) == noun))
+        .map(command_of)
+        .collect();
+    let verbs = known.iter().filter_map(|command| command.split_once(' ')).map(|(_, verb)| verb);
+    let near = closest(verb, verbs).map(|near| format!("{noun} {near}")).or_else(|| {
+        let says = |command: &&String| {
+            let entry = command.split_once(' ').and_then(|(noun, verb)| find(noun, verb));
+            entry.is_some_and(|entry| {
+                let about = entry.spec.summary.to_lowercase();
+                about.split(|c: char| !c.is_alphanumeric()).any(|word| stem(word) == stem(verb))
+            })
+        };
+        known.iter().find(says).cloned()
+    });
+    near.map(|near| format!("oak {near}"))
 }
 
 pub fn run(session: &Session, words: &[String], input: Option<Map<String, Value>>) -> Done<Report> {
@@ -388,7 +555,10 @@ pub fn run(session: &Session, words: &[String], input: Option<Map<String, Value>
         return Ok(Report::new(&commands, verbs.clone())?.then(format!("oak {noun} <command> --help")));
     };
     let Some(entry) = find(noun, verb) else {
-        return usage(format!("there is no 'oak {noun} {verb}'; there is:\n{verbs}"));
+        let near = meant(noun, verb)
+            .map(|near| format!("; did you mean '{near}'?"))
+            .unwrap_or_default();
+        return usage(format!("there is no 'oak {noun} {verb}'{near}\nThere is:\n{verbs}"));
     };
     let mut parsed = parse(entry, rest)?;
     if parsed.help {
@@ -409,7 +579,7 @@ pub fn early_options(words: &[String]) -> Option<Parsed> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RESERVED, closest, dashed, fields, find, nouns, parse, required};
+    use super::{RESERVED, closest, dashed, fields, find, help, meant, nouns, parse, required};
     use crate::args::Cli;
     use clap::CommandFactory;
     use oaktree_platform::registry;
@@ -454,6 +624,28 @@ mod tests {
         assert!(parse(get, &words("seven")).is_err());
         assert!(required(&get.input_schema()).contains(&"number"));
         Ok(())
+    }
+
+    #[test]
+    fn settings_inside_an_object_have_their_own_options() -> TestResult {
+        let rules = find("repo", "set-policy").ok_or("missing")?;
+        let parsed = parse(rules, &words("--approvals-needed 2 --merge-queue --required-checks a,b"))?;
+        let wanted = json!({ "approvals_needed": 2, "merge_queue": true, "required_checks": ["a", "b"] });
+        assert_eq!(parsed.input["policy"], wanted);
+        assert!(help(rules).contains("--approvals-needed <integer>"));
+        assert!(!help(rules).contains("<policy>"));
+        assert!(parse(rules, &words("--approvals 2")).is_err());
+        let account = find("service-account", "create").ok_or("missing")?;
+        let parsed = parse(account, &words("deploy --limits-repo app --repo acme/app"))?;
+        assert_eq!((&parsed.input["limits"]["repo"], parsed.repo.as_deref()), (&json!("app"), Some("acme/app")));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_action_names_the_one_that_does_it() {
+        assert_eq!(meant("issue", "close").as_deref(), Some("oak issue update"));
+        assert_eq!(meant("issue", "creat").as_deref(), Some("oak issue create"));
+        assert_eq!(meant("issue", "xyzzy"), None);
     }
 
     #[test]

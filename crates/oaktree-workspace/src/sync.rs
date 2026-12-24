@@ -262,6 +262,7 @@ impl Workspace {
         stack: Vec<ObjectId>,
         signer: Signer<'_>,
         now_ns: i64,
+        keep: bool,
     ) -> Result<Vec<ObjectId>, WorkspaceError> {
         let mut renamed: HashMap<ObjectId, ObjectId> = HashMap::new();
         let mut signed = Vec::with_capacity(stack.len());
@@ -288,6 +289,9 @@ impl Workspace {
         let (Some(last), false) = (signed.last().copied(), renamed.is_empty()) else {
             return Ok(signed);
         };
+        if !keep {
+            return Ok(signed);
+        }
         let head = self.current_head()?;
         let mut state = self.state().clone();
         let refs: Vec<RefEdit> = self.head_moves(&mut state, head, last);
@@ -357,11 +361,8 @@ impl Workspace {
         if stack.is_empty() {
             return Err(WorkspaceError::NothingToLand(branch));
         }
-        if act.dry_run {
-            return Ok((branch, stack, 0));
-        }
         let stack = match act.signer {
-            Some(signer) => self.sign_stack(stack, signer, act.timestamp_ns)?,
+            Some(signer) => self.sign_stack(stack, signer, act.timestamp_ns, !act.dry_run)?,
             None => stack,
         };
         let uploaded = self.upload(remote, &stack)?;
@@ -376,27 +377,19 @@ impl Workspace {
     ) -> Result<LandedLocally, WorkspaceError> {
         let (follows, changes, uploaded_objects) = self.share(remote, act)?;
         let branch = onto.unwrap_or(&follows).to_string();
+        let input = json!({ "branch": branch, "changes": changes });
         let mut landed = LandedLocally {
             branch: branch.clone(),
             uploaded_objects,
-            report: LandReport::Ready {
-                onto: None,
-                needs_rebase: false,
-                files_changed: 0,
-            },
+            report: remote.try_out("change.land", input, act.dry_run)?,
             updated_files: false,
             changes,
         };
-        if act.dry_run {
-            return Ok(landed);
-        }
-        let input = json!({ "branch": branch, "changes": landed.changes });
-        landed.report = remote.ask("change.land", input)?;
         let is_there = matches!(
             landed.report,
             LandReport::Landed { .. } | LandReport::AlreadyLanded { .. }
         );
-        if is_there && branch == follows {
+        if is_there && branch == follows && !act.dry_run {
             match self.sync(remote, act) {
                 Ok(report) => landed.updated_files = report.outcome.is_clean(),
                 Err(WorkspaceError::LocalChanges(_)) => {}

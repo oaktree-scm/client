@@ -26,6 +26,13 @@ pub struct Global {
     #[arg(long, global = true, value_name = "ORG/REPO", help = "Repository to use on the server")]
     pub repo: Option<String>,
     #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        help = "Trust the certificates in this PEM file for this server, from now on"
+    )]
+    pub trust: Option<PathBuf>,
+    #[arg(
         id = "start-in",
         short = 'C',
         long = "dir",
@@ -34,12 +41,6 @@ pub struct Global {
         help = "Run as if started in DIR"
     )]
     pub dir: Option<PathBuf>,
-}
-
-#[derive(Args)]
-pub struct Trust {
-    #[arg(long, value_name = "FILE", help = "Trust the certificates in this PEM file for this server")]
-    pub trust: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -59,7 +60,7 @@ pub enum StashDo {
     },
     #[command(about = "List what was put aside")]
     List,
-    #[command(about = "Bring stashed work back; the newest unless named")]
+    #[command(about = "Bring stashed work back and take it off the list")]
     Apply {
         #[arg(help = "Its name in 'oak stash list'; the newest unless given")]
         name: Option<String>,
@@ -120,8 +121,6 @@ pub enum Command {
         only: Vec<String>,
         #[arg(long = "virtual", conflicts_with = "only", help = "Load each file when it is first read")]
         virtual_files: bool,
-        #[command(flatten)]
-        trust: Trust,
     },
     #[command(about = "Bring back a virtual checkout, such as after a restart of this machine")]
     Mount {
@@ -240,6 +239,8 @@ pub enum Command {
         at: Option<String>,
         #[arg(long, requires = "name", conflicts_with = "at", help = "Delete the tag")]
         delete: bool,
+        #[arg(long, requires = "name", conflicts_with = "delete", help = "Put it on the server too, where it can't be moved")]
+        share: bool,
     },
     #[command(about = "Merge another branch or change into this one")]
     Merge {
@@ -312,11 +313,9 @@ pub enum Command {
     Sync,
     #[command(about = "Put your changes on the server's branch")]
     Land {
-        #[arg(long, value_name = "BRANCH", help = "Branch to land on; the one with the same name unless given")]
+        #[arg(long, value_name = "BRANCH", help = "Branch to land on, made if it is new; unless given, the server's branch of the same name or else its default")]
         onto: Option<String>,
     },
-    #[command(about = "Upload your changes without landing them")]
-    Share,
     #[command(about = "Ask for a review of your changes, or upload a new version of one")]
     Propose {
         #[arg(long, help = "Defaults to the first line of your last change")]
@@ -342,8 +341,6 @@ pub enum Command {
         label: Option<String>,
         #[arg(long, value_name = "ORG", help = "Approve through this organization's identity provider")]
         sso: Option<String>,
-        #[command(flatten)]
-        trust: Trust,
     },
     #[command(about = "Forget this machine's key and remove it from your account")]
     Logout {
@@ -360,8 +357,6 @@ pub enum Command {
         code: Option<String>,
         #[arg(long, help = "Your name as others see it")]
         display_name: Option<String>,
-        #[command(flatten)]
-        trust: Trust,
     },
     #[command(about = "Get back into an account with a recovery code")]
     Recover {
@@ -369,25 +364,29 @@ pub enum Command {
         code: String,
         #[arg(value_name = "URL", help = "https://<host>; the server of this workspace unless given")]
         address: Option<String>,
-        #[command(flatten)]
-        trust: Trust,
     },
     #[command(about = "Show who you are signed in as")]
     Whoami,
-    #[command(about = "Make an agent that works under your name, with its own key and token")]
+    #[command(about = "Give an agent its own key and only the access it needs")]
     Agent {
         #[arg(help = "What to call it")]
         name: String,
-        #[arg(long, value_name = "DIR", help = "A new folder for its key and token")]
+        #[arg(long, value_name = "DIR", help = "A new folder for its key; the agent runs with OAK_HOME set to it")]
         into: PathBuf,
+        #[arg(long = "path", value_name = "PATH", help = "It may change files only under this path; may be repeated")]
+        paths: Vec<String>,
+        #[arg(long = "allow", value_name = "PERMISSION", value_delimiter = ',', help = "Exactly these permissions; usually what the 'write' role has")]
+        allow: Vec<String>,
         #[arg(long, help = "The model it runs on")]
         model: Option<String>,
         #[arg(long, help = "The program that runs it")]
         harness: Option<String>,
-        #[arg(long, value_name = "SECONDS", help = "How long it may work")]
+        #[arg(long, value_name = "SECONDS", help = "How long it may work; at most as long as your own session")]
         ttl_seconds: Option<u64>,
         #[arg(long, help = "Not only in this repository")]
         everywhere: bool,
+        #[arg(long, conflicts_with_all = ["ttl_seconds", "everywhere", "allow", "model", "harness"], help = "Make an account of the organization, which works until someone removes it")]
+        lasting: bool,
     },
     #[command(about = "Show or choose a nearby cache for downloads")]
     Cache {
@@ -395,8 +394,6 @@ pub enum Command {
         address: Option<String>,
         #[arg(long, conflicts_with = "address", help = "Stop using a cache")]
         off: bool,
-        #[command(flatten)]
-        trust: Trust,
     },
     #[command(about = "Follow events as they happen")]
     Watch {
@@ -453,8 +450,10 @@ pub enum Command {
         #[arg(required = true, help = "The command, such as 'issue create'")]
         command: Vec<String>,
     },
-    #[command(about = "Explain how to work with Oak")]
+    #[command(about = "Explain how to work with Oak, or one topic: pipelines, agents, rules")]
     Guide {
+        #[arg(conflicts_with = "install", help = "What to explain; the daily work unless given")]
+        topic: Option<String>,
         #[arg(long, help = "Write it into AGENTS.md at the top of this workspace")]
         install: bool,
     },
@@ -486,7 +485,7 @@ mod tests {
             .filter(|arg| arg.is_global_set())
             .map(|arg| arg.get_id().to_string())
             .collect();
-        assert_eq!(global.len(), 5);
+        assert_eq!(global.len(), 6);
         let mut found = Vec::new();
         clashes(&command, &global, "oak", &mut found);
         assert!(found.is_empty(), "{found:?}");
