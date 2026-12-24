@@ -10,6 +10,7 @@ use crate::error::Done;
 use crate::output::{Exit, Report};
 use crate::session::{Desk, Session};
 use crate::{guide, server_ops, text};
+use oaktree_client::now_ns;
 use oaktree_workspace::IntegrationReport;
 
 fn integrated(verb: &str, report: &IntegrationReport) -> Done<Report> {
@@ -25,10 +26,27 @@ fn integrated(verb: &str, report: &IntegrationReport) -> Done<Report> {
 }
 
 impl Desk {
+    fn tidied(&mut self, session: &Session, mut report: Report) -> Report {
+        if !session.global.dry_run
+            && let Err(error) = self.ws.tidy_when_due(now_ns())
+        {
+            report.warnings.push(format!("old objects were not cleaned up: {error}"));
+        }
+        report
+    }
+
     fn finish(&self, session: &Session, report: Report) -> Report {
+        self.finish_after(session, report, 0)
+    }
+
+    fn finish_after(&self, session: &Session, report: Report, uploaded: u64) -> Report {
         if session.global.dry_run {
+            let kept = match uploaded {
+                0 => "dry run, nothing changed".to_string(),
+                _ => format!("dry run, nothing changed; the server was sent {uploaded} objects to check"),
+            };
             Report {
-                text: format!("dry run, nothing changed: {}", report.text),
+                text: format!("{kept}: {}", report.text),
                 next: if report.exit == Exit::Fine { Vec::new() } else { report.next },
                 ..report
             }

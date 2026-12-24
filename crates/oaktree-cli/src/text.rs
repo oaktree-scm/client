@@ -1,4 +1,4 @@
-use oaktree_client::now_ns;
+use oaktree_client::{now_ns, time_text};
 use oaktree_core::{DiffLineKind, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::BlameArtifact;
@@ -27,23 +27,6 @@ pub fn plural(count: usize, one: &str) -> String {
 
 pub fn branch(name: &str) -> &str {
     name.strip_prefix("heads/").or_else(|| name.strip_prefix("tags/")).unwrap_or(name)
-}
-
-pub fn time(ns: i64) -> String {
-    let seconds = ns.div_euclid(1_000_000_000);
-    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    let (hour, minute, second) = (rest / 3600, rest / 60 % 60, rest % 60);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}Z")
 }
 
 pub fn how_long_until(ns: i64) -> String {
@@ -83,6 +66,9 @@ pub fn status(status: &WorkspaceStatus, waiting: usize, connected: bool) -> Stri
     files(&mut out, "deleted", &status.deleted);
     for path in &status.untrackable {
         let _ = writeln!(out, "  {:<10} {path}", "unusable");
+    }
+    for path in &status.nested {
+        let _ = writeln!(out, "  {:<10} {path} (a workspace of its own, left out of this one)", "separate");
     }
     if status.is_clean() {
         out.push_str("nothing to commit\n");
@@ -138,7 +124,7 @@ pub fn change(summary: &ChangesetSummary) -> String {
         let _ = writeln!(out, "merges  {}", parents.join(" "));
     }
     let _ = writeln!(out, "author  {}", summary.author);
-    let _ = writeln!(out, "date    {}", time(summary.timestamp_ns));
+    let _ = writeln!(out, "date    {}", time_text(summary.timestamp_ns));
     out.push('\n');
     for line in summary.message.lines() {
         let _ = writeln!(out, "    {line}");
@@ -154,7 +140,7 @@ pub fn log(changes: &[ChangesetSummary]) -> String {
             out,
             "{}  {}  {:<16} {subject}",
             short(&one.id),
-            time(one.timestamp_ns),
+            time_text(one.timestamp_ns),
             one.author
         );
     }
@@ -171,7 +157,7 @@ pub fn blame(blame: &BlameArtifact, contents: &[u8]) -> String {
                 out,
                 "{}  {}  {:<16} {:>5}  {}",
                 short(&span.origin_changeset),
-                &time(span.timestamp_ns)[..10],
+                &time_text(span.timestamp_ns)[..10],
                 span.author,
                 span.start_line + offset,
                 lines.next().unwrap_or_default()
@@ -276,7 +262,7 @@ fn plain(name: &str, value: &Value) -> String {
         Value::Null => "-".to_string(),
         Value::String(text) => text.clone(),
         Value::Number(number) if name.ends_with("_ns") => {
-            number.as_i64().map_or_else(|| number.to_string(), time)
+            number.as_i64().map_or_else(|| number.to_string(), time_text)
         }
         Value::Array(items) if items.is_empty() => "none".to_string(),
         Value::Array(items) => {
@@ -363,15 +349,15 @@ pub fn value(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{time, value};
+    use super::{time_text, value};
     use serde_json::json;
 
     #[test]
     fn times_are_written_as_utc() {
-        assert_eq!(time(0), "1970-01-01 00:00:00Z");
-        assert_eq!(time(951_827_696_000_000_000), "2000-02-29 12:34:56Z");
-        assert_eq!(time(4_102_444_799_000_000_000), "2099-12-31 23:59:59Z");
-        assert_eq!(time(-1), "1969-12-31 23:59:59Z");
+        assert_eq!(time_text(0), "1970-01-01 00:00:00Z");
+        assert_eq!(time_text(951_827_696_000_000_000), "2000-02-29 12:34:56Z");
+        assert_eq!(time_text(4_102_444_799_000_000_000), "2099-12-31 23:59:59Z");
+        assert_eq!(time_text(-1), "1969-12-31 23:59:59Z");
     }
 
     #[test]

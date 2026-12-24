@@ -339,6 +339,7 @@ impl VirtualFiles {
         let WorkingTree {
             files,
             mut untrackable,
+            nested,
         } = cache.scan(&own, workspace.root(), &tracked, params)?;
         let mut changed = BTreeMap::new();
         for (path, entry) in &files {
@@ -377,6 +378,7 @@ impl VirtualFiles {
         Ok(WorkingChanges {
             changed,
             untrackable,
+            nested,
         })
     }
 

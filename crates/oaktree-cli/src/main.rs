@@ -12,7 +12,7 @@ mod text;
 use args::{Cli, Command, Global};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches};
-use error::{CliError, Done};
+use error::CliError;
 use output::{Exit, Report};
 use session::Session;
 use std::process::ExitCode;
@@ -35,19 +35,12 @@ fn with_options(global: Global, words: &[String]) -> Global {
     }
 }
 
-fn execute(global: Global, command: Command) -> Done<Report> {
-    let session = Session::new(global, true)?;
-    let done = commands::run(&session, command);
-    let saved = session.save_sessions();
-    let report = done?;
-    saved?;
-    session.keep_trust()?;
-    Ok(report)
-}
-
 fn print(report: &Report, json: bool) -> std::io::Result<()> {
     if json {
         return output::print_line(&report.envelope().to_string());
+    }
+    for warning in &report.warnings {
+        output::tell(&format!("oak: {warning}"));
     }
     match &report.raw {
         Some(bytes) => output::print_bytes(bytes),
@@ -93,7 +86,7 @@ fn main() -> ExitCode {
     };
     let json = global.json;
     let is_mcp = matches!(cli.command, Command::Mcp);
-    let (printed, exit) = match execute(global, cli.command) {
+    let (printed, exit) = match Session::run(global, true, |session| commands::run(session, cli.command)) {
         Ok(_) if is_mcp => (Ok(()), Exit::Fine),
         Ok(report) => (print(&report, json), report.exit),
         Err(error) => (print_failure(&error, json), error.class().1),

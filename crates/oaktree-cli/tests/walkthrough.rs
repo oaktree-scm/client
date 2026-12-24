@@ -237,7 +237,8 @@ fn work_together(how: &[&str]) -> Any<()> {
     ana.write("feature.txt", "new\n")?;
     ana.run(&["commit", "-m", "add a feature\n\nbecause it helps"])?.fine()?;
     let tried = ana.oak("propose --reviewer ben --dry-run")?.fine()?.out;
-    assert!(tried.starts_with("dry run, nothing changed: review "), "{tried}");
+    assert!(tried.starts_with("dry run, nothing changed; the server was sent "), "{tried}");
+    assert!(tried.contains(" objects to check: review "), "{tried}");
     assert_eq!(ana.json("review list")?["items"], json!([]));
     let review = ana.json("propose --reviewer ben")?;
     assert_eq!((&review["title"], &review["description"]), (&json!("add a feature"), &json!("because it helps")));
@@ -248,6 +249,11 @@ fn work_together(how: &[&str]) -> Any<()> {
     let newest = detail["review"]["iterations"][1]["changes"][1].as_str().ok_or("no change")?;
     let shown = ben.oak("review diff 1")?.fine()?.out;
     assert_eq!(shown, "added feature.txt\n@@ -0,0 +1,1 @@\n+newer\n");
+    ben.run(&["review", "comment", "1", "say why", "--path", "feature.txt", "--line", "1"])?.fine()?;
+    assert!(ana.oak("review get 1")?.fine()?.out.contains("next: oak review resolve-comment 1 "));
+    ana.run(&["review", "comment", "1", "because it helps", "--reply-to", "1"])?.fine()?;
+    ana.oak("review resolve-comment 1 1")?.fine()?;
+    assert_eq!(ana.json("review get 1")?["open_comments"], json!(0));
     ben.oak(&format!("review verdict 1 approve {}", &newest[..12]))?.fine()?;
     let landed = ben.oak("review land 1")?.fine()?.out;
     assert!(landed.starts_with("landed 2 changes on main; now at ") && landed.ends_with("next: oak sync\n"), "{landed}");
@@ -300,6 +306,15 @@ fn everyday_local_commands_work_without_a_server() -> Any<()> {
     oak("undo")?.fine()?;
     assert_eq!(read("a")?, "2\n");
     oak("redo")?.fine()?;
+    write("a", "2\n")?;
+    write("new", "mine\n")?;
+    oak("restore .")?.fine()?;
+    assert_eq!((read("a")?, read("new")?), ("1\n".into(), "mine\n".into()));
+    fs::remove_file(root.join("new"))?;
+    oak("restore . --from HEAD~1")?.fine()?;
+    assert_eq!(read("deep/b")?, "b\n");
+    oak("undo")?.fine()?;
+    assert_eq!(read("deep/b")?, "bb\n");
     run_in(&root, &["restore", "../outside"])?.exits(2)?;
 
     write("a", "stashed\n")?;
@@ -307,6 +322,7 @@ fn everyday_local_commands_work_without_a_server() -> Any<()> {
     assert_eq!(read("a")?, "1\n");
     oak("stash apply")?.fine()?;
     assert_eq!(read("a")?, "stashed\n");
+    assert!(oak("undo --list")?.fine()?.out.contains("  stash apply\n"));
     oak("switch elsewhere")?.exits(5)?;
     oak("commit -m three")?.fine()?;
 
@@ -328,6 +344,27 @@ fn everyday_local_commands_work_without_a_server() -> Any<()> {
         write("count", &format!("{number}\n"))?;
         oak(&format!("commit -m count-{number}"))?.fine()?;
     }
+    let away = oak("switch HEAD~1")?.fine()?.out;
+    assert!(away.contains("no branch") || away.contains("detached"), "{away}");
+    write("loose", "l\n")?;
+    let loose = oak("commit -m loose")?.fine()?.out;
+    assert!(loose.contains("on no branch") && loose.contains("oak switch -c"), "{loose}");
+    let left = oak("switch main")?.fine()?.out;
+    assert!(left.contains("1 change left behind on no branch"), "{left}");
+    let hint = left.lines().find_map(|line| line.strip_prefix("next: oak ")).ok_or("no advice")?;
+    oak(&hint.replace("<name>", "found-again"))?.fine()?;
+    assert!(!oak("switch found-again")?.fine()?.out.contains("left behind"));
+    assert_eq!(read("loose")?, "l\n");
+    oak("switch main")?.fine()?;
+
+    let inner = root.join("inner");
+    fs::create_dir(&inner)?;
+    fs::write(inner.join("own"), "o\n")?;
+    run_in(&inner, &["init"])?.fine()?;
+    let status = oak("status")?.fine()?.out;
+    assert!(status.contains("separate   inner") && status.contains("nothing to commit"), "{status}");
+    fs::remove_dir_all(&inner)?;
+
     oak("bisect bad")?.fine()?;
     oak("bisect good v1")?.fine()?;
     let script = "test $(cat count 2>/dev/null || echo 0) -lt 7";
@@ -625,7 +662,7 @@ fn tags_branches_and_undo_say_what_the_server_has() -> Any<()> {
     assert!(ana.oak("tag")?.fine()?.out.contains("v1  (only here)"));
     ana.oak("tag v1 --share --dry-run")?.fine()?;
     assert_eq!(ben.oak("tag")?.fine()?.out, "none\n");
-    ana.oak("tag v1 --share")?.fine()?;
+    ana.oak("tag tags/v1 --share")?.fine()?;
     assert!(ben.oak("tag")?.fine()?.out.contains("v1  (only on the server)"));
     ben.oak("switch v1")?.fine()?;
     ben.oak("sync")?.exits(1)?;
@@ -669,6 +706,103 @@ fn tags_branches_and_undo_say_what_the_server_has() -> Any<()> {
     assert!(undone.contains("the server still has"), "{undone}");
     ana.oak("sync")?.fine()?;
     assert_eq!(ana.read("again.txt")?, "a\n");
+    Ok(())
+}
+
+#[test]
+fn verdicts_are_signed_by_the_command() -> Any<()> {
+    let office = Office::open()?;
+    let (ana, ben) = (office.person("ana")?, office.person("ben")?);
+    found(&ana)?;
+    ana.oak("collaborator set ben --role write")?.fine()?;
+    ana.oak("repo set-policy --signed-approvals --approvals-needed 1")?.fine()?;
+    ana.save("feature.txt", "new\n")?;
+    ana.oak("propose")?.fine()?;
+    let newest = ana.json("log")?[0]["id"].as_str().ok_or("no change")?.to_string();
+    let folder = office.dir.path();
+    let decide = ["review", "verdict", "1", "approve", &newest[..12], "--repo", "ana/app"];
+    ben.run_in(folder, &decide)?.fine()?;
+    let detail = ana.json("review get 1")?;
+    assert!(detail.to_string().contains("ed25519_sig"), "{detail}");
+    ana.oak("review land 1")?.fine()?;
+    Ok(())
+}
+
+#[test]
+fn landing_is_never_reported_as_a_failure_afterwards() -> Any<()> {
+    let office = Office::open()?;
+    let (ana, ben) = (office.person("ana")?, office.person("ben")?);
+    found(&ana)?;
+    ana.oak("collaborator set ben --role write")?.fine()?;
+    join(&ben, &[])?;
+    ben.save("shared.txt", "from ben\n")?;
+    ben.oak("land")?.fine()?;
+    ana.save("other.txt", "from ana\n")?;
+    ana.write("shared.txt", "not committed yet\n")?;
+    let said = ana.oak("land")?.fine()?.out;
+    assert!(said.starts_with("landed 1 change on main"), "{said}");
+    assert!(said.contains("did not follow") && said.contains("shared.txt"), "{said}");
+    assert!(said.ends_with("next: oak sync\n"), "{said}");
+    assert_eq!(ana.read("shared.txt")?, "not committed yet\n");
+    assert!(ben.oak("sync")?.fine()?.out.contains("sync"));
+    assert_eq!(ben.read("other.txt")?, "from ana\n");
+    Ok(())
+}
+
+fn kept_state(person: &Person<'_>) -> Any<Vec<(PathBuf, Vec<u8>)>> {
+    let mut held = Vec::new();
+    for path in walk(&person.desk)? {
+        let is_state = path.extension().is_some_and(|kind| kind == "json");
+        if path.is_file() && (is_state || !path.starts_with(person.desk.join(".oak"))) {
+            held.push((path.clone(), fs::read(&path)?));
+        }
+    }
+    held.sort();
+    Ok(held)
+}
+
+#[test]
+fn a_trial_run_leaves_the_workspace_as_it_was() -> Any<()> {
+    let office = Office::open()?;
+    let (ana, ben) = (office.person("ana")?, office.person("ben")?);
+    found(&ana)?;
+    ana.oak("collaborator set ben --role write")?.fine()?;
+    join(&ben, &[])?;
+    ana.save("news.txt", "news\n")?;
+    ana.oak("land")?.fine()?;
+    let rules = r#"[{"path":"src","readers":["ana"],"writers":null}]"#;
+    ana.run(&["repo", "set-path-rules", "--rules", rules])?.fine()?;
+    ben.save("mine.txt", "one\n")?;
+    ben.save("mine.txt", "two\n")?;
+    ben.oak("undo")?.fine()?;
+    ben.write("shared.txt", "unsaved\n")?;
+    let refs = |person: &Person<'_>| person.json("log remote/main");
+    let (files, seen) = (kept_state(&ben)?, refs(&ben)?);
+    for line in ["sync", "land", "propose", "stash", "restore .", "switch -c new", "commit -m x", "tag t"] {
+        ben.oak(&format!("{line} --dry-run"))?.fine()?;
+        assert!(kept_state(&ben)? == files, "{line} changed something");
+    }
+    assert_eq!(refs(&ben)?, seen);
+    ben.oak("restore .")?.fine()?;
+    ben.oak("sync")?.fine()?;
+    assert!(!ben.desk.join("src").exists());
+    assert_eq!(ben.read("news.txt")?, "news\n");
+    Ok(())
+}
+
+#[test]
+fn connecting_elsewhere_forgets_what_the_last_server_had() -> Any<()> {
+    let office = Office::open()?;
+    let ana = office.person("ana")?;
+    found(&ana)?;
+    assert_eq!(ana.json("status")?["waiting_to_land"], json!(0));
+    ana.run(&["connect", &format!("{}/ana/second", office.url), "--create"])?.fine()?;
+    assert_eq!(ana.json("status")?["waiting_to_land"], json!(1));
+    ana.oak("land")?.fine()?;
+    assert_eq!(ana.json("status")?["waiting_to_land"], json!(0));
+    let again = office.dir.path().join("again").display().to_string();
+    ana.run(&["clone", &format!("{}/ana/second", office.url), &again])?.fine()?;
+    assert_eq!(fs::read_to_string(Path::new(&again).join("shared.txt"))?, SHARED);
     Ok(())
 }
 

@@ -108,18 +108,10 @@ fn run(global: &Global, wanted: Run) -> Done<Report> {
         Command::Mcp => usage("this is already an MCP server"),
         Command::OnServer(words) => {
             let global = crate::with_options(global, &words);
-            let session = Session::new(global, false)?;
-            let done = server_ops::run(&session, &words, wanted.input);
-            session.save_sessions()?;
-            done
+            Session::run(global, false, |session| server_ops::run(session, &words, wanted.input))
         }
         _ if wanted.input.is_some() => usage("only server commands take 'input'; use 'args'"),
-        command => {
-            let session = Session::new(global, false)?;
-            let done = crate::commands::run(&session, command);
-            session.save_sessions()?;
-            done
-        }
+        command => Session::run(global, false, |session| crate::commands::run(session, command)),
     }
 }
 

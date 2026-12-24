@@ -5,12 +5,12 @@ use crate::error::{CliError, Done, usage};
 use crate::output::{Exit, Report, print_line, printable};
 use crate::session::{Desk, Session, Who};
 use crate::text;
-use oaktree_client::{Call, Client, Options, now_ns};
+use oaktree_client::{Call, Client, Options, now_ns, time_text};
 use oaktree_core::RepoPath;
 use oaktree_platform::landing::LandReport;
 use oaktree_platform::repos::Repo;
 use oaktree_platform::reviews::Review;
-use oaktree_workspace::{RemoteAddress, Workspace, WorkspaceConfig, WorkspaceError};
+use oaktree_workspace::{RemoteAddress, Workspace, WorkspaceError};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -158,10 +158,7 @@ pub fn connect(
             Some(who) => who.name,
             None => desk.ws.config().author.clone(),
         };
-        desk.ws.update_config(WorkspaceConfig {
-            author,
-            remote: Some(remote),
-        })?;
+        desk.ws.connect_to(author, remote, now_ns())?;
     }
     let step = if create { "oak land" } else { "oak sync" };
     Ok(desk.finish(session, Report::new(&result, text)?.then(step)))
@@ -187,6 +184,7 @@ pub fn sync(session: &Session) -> Done<Report> {
         }
     }
     done.result = serde_json::to_value(&report)?;
+    done = desk.tidied(session, done);
     Ok(desk.finish(session, done))
 }
 
@@ -224,14 +222,21 @@ pub fn land(session: &Session, onto: Option<String>) -> Done<Report> {
         Ok(landed) => landed,
         Err(error) => return Err(advise_landing(&desk, onto.as_deref(), error.into())),
     };
-    let shown = text::landing(&landed.report, text::branch(&landed.branch));
+    let mut shown = text::landing(&landed.report, text::branch(&landed.branch));
+    if let Some(why) = &landed.not_synced {
+        shown = format!("{}\nthe server has it, but this workspace did not follow: {why}", shown.trim_end());
+    }
+    let step = if desk.ws.state().pending.is_some() { "oak status" } else { "oak sync" };
     let report = Report::new(&landed, shown)?;
     let report = match &landed.report {
-        LandReport::Landed { .. } if !landed.updated_files => report.then("oak sync"),
+        LandReport::Landed { .. } | LandReport::AlreadyLanded { .. } if !landed.updated_files => {
+            report.then(step)
+        }
         LandReport::Conflicted { .. } => report.exiting(Exit::NeedsAction).then("oak sync"),
         _ => report,
     };
-    Ok(desk.finish(session, report))
+    let report = desk.tidied(session, report);
+    Ok(desk.finish_after(session, report, landed.uploaded_objects))
 }
 
 pub struct Proposal {
@@ -249,7 +254,7 @@ pub fn propose(session: &Session, wanted: Proposal) -> Done<Report> {
     let remote = desk.connected()?;
     must_sign(session, remote.client().address(), desk.who.as_ref())?;
     let (ws, act) = desk.split();
-    let (branch, changes, _) = ws.share(&remote, wanted.onto.as_deref(), act)?;
+    let (branch, changes, uploaded) = ws.share(&remote, wanted.onto.as_deref(), act)?;
     let message = match changes.last() {
         Some(last) => ws.cas().get_changeset(last)?.message,
         None => String::new(),
@@ -294,7 +299,7 @@ pub fn propose(session: &Session, wanted: Proposal) -> Done<Report> {
     let report = report
         .then(format!("oak review get {number}"))
         .then(format!("oak propose --review {number}"));
-    Ok(desk.finish(session, report))
+    Ok(desk.finish_after(session, report, uploaded))
 }
 
 fn event_line(event: &Value) -> String {
@@ -312,7 +317,7 @@ fn event_line(event: &Value) -> String {
     };
     let field = |name: &str| event.get(name).and_then(Value::as_str).unwrap_or("-").to_string();
     let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
-    let when = event.get("timestamp_ns").and_then(Value::as_i64).map_or_else(String::new, text::time);
+    let when = event.get("timestamp_ns").and_then(Value::as_i64).map_or_else(String::new, time_text);
     printable(&format!("{seq}  {when}  {}  {}  {detail}", field("actor"), field("kind")))
 }
 

@@ -10,6 +10,8 @@ use oaktree_crypto::ObjectId;
 use oaktree_platform::landing::LandReport;
 use oaktree_platform::operation::{Entry, add_text_argument};
 use oaktree_platform::registry;
+use oaktree_platform::repos::Repo;
+use oaktree_platform::reviews::{ReviewDetail, VERDICT_DOMAIN, VerdictKind, verdict_signing_bytes};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -439,6 +441,33 @@ fn complete_ids(client: &Client, session: &Session, schema: &Value, input: &mut 
     Ok(())
 }
 
+fn sign_verdict(
+    client: &Client,
+    session: &Session,
+    server: &str,
+    input: &mut Map<String, Value>,
+) -> Done<()> {
+    let part = |name: &str| input.get(name).cloned().unwrap_or_default();
+    let Some(key) = session.who(server)?.and_then(|who| who.key) else {
+        return Ok(());
+    };
+    let (Some(number), Ok(head), Ok(kind)) = (
+        part("number").as_u64(),
+        serde_json::from_value::<ObjectId>(part("head")),
+        serde_json::from_value::<VerdictKind>(part("verdict")),
+    ) else {
+        return Ok(());
+    };
+    let place = json!({ "org": part("org"), "repo": part("repo") });
+    let repo: Repo = session.wait(client.ask("repo.get", place.clone()))?;
+    let mut which = place;
+    which["number"] = json!(number);
+    let detail: ReviewDetail = session.wait(client.ask("review.get", which))?;
+    let bytes = verdict_signing_bytes(&repo.id, number, &detail.review.branch, &head, kind);
+    input.insert("signature".to_string(), json!(key.sign(VERDICT_DOMAIN, &bytes)));
+    Ok(())
+}
+
 fn shown(name: &str, answer: &Value) -> Done<String> {
     if matches!(name, "review.diff" | "change.diff") {
         return Ok(text::file_diffs(serde_json::from_value(answer.clone())?));
@@ -464,6 +493,9 @@ pub fn call(session: &Session, entry: &Entry, mut input: Map<String, Value>) -> 
     let server = session.default_server()?;
     let client = session.client(&server)?;
     complete_ids(&client, session, &schema, &mut input)?;
+    if entry.spec.name == "review.verdict" && !input.contains_key("signature") {
+        sign_verdict(&client, session, &server, &mut input)?;
+    }
     let options = Options {
         dry_run: session.global.dry_run,
     };

@@ -1,6 +1,7 @@
 use crate::args::Global;
 use crate::error::{At, CliError, Done, usage};
 use crate::home::{Account, Home, ServerHome, read_key};
+use crate::output::Report;
 use oaktree_auth::{CapabilityToken, IssuedToken};
 use oaktree_client::remote::Remote;
 use oaktree_client::{Client, ClientError, Identity, SOCKET, Transport, now_ns};
@@ -222,7 +223,18 @@ impl Session {
         }
     }
 
-    pub fn save_sessions(&self) -> Done<()> {
+    pub fn run(global: Global, may_stream: bool, work: impl FnOnce(&Self) -> Done<Report>) -> Done<Report> {
+        let session = Self::new(global, may_stream)?;
+        let done = work(&session);
+        let saved = session.save_sessions();
+        let mut report = done?;
+        for problem in [saved, session.keep_trust()].into_iter().filter_map(Result::err) {
+            report.warnings.push(format!("this worked, but what to remember for next time was not saved: {problem}"));
+        }
+        Ok(report)
+    }
+
+    fn save_sessions(&self) -> Done<()> {
         for (_, held) in self.open.borrow().iter().filter(|(_, held)| held.keeps_session) {
             if let Some(session) = held.client.session()
                 && held.resumed.as_ref() != Some(&session)
@@ -382,7 +394,7 @@ impl Desk {
             return Err(error.into());
         };
         let on_server = base.strip_prefix("remote/").unwrap_or(base);
-        match self.ws.find_remotely(remote, on_server, now_ns())? {
+        match self.ws.find_remotely(remote, on_server, act_as(self.who.as_ref(), self.dry_run))? {
             Some(id) => Ok(format!("{id}{steps}")),
             None => Err(error.into()),
         }

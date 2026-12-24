@@ -1,6 +1,6 @@
 use crate::{TestResult, path, read, write};
 use oaktree_client::remote::Remote;
-use oaktree_client::Transport;
+use oaktree_client::{Client, Identity, Transport};
 use oaktree_crypto::{HybridKeypair, ObjectId};
 use oaktree_merge::Signer;
 use oaktree_platform::landing::LandReport;
@@ -12,7 +12,10 @@ use oaktree_workspace::{
 use serde_json::{Value, json};
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 
 struct Office {
@@ -285,6 +288,99 @@ fn paths_someone_may_not_read_stay_out_of_the_way() -> TestResult {
     anas.ws.sync(&anas.remote, ana.act())?;
     assert_eq!(read(&anas.ws, "secret/plan")?, "changed\n");
     assert_eq!(read(&anas.ws, "src/lib.rs")?, "ben\n");
+    Ok(())
+}
+
+struct Wire {
+    address: String,
+    received: Arc<AtomicUsize>,
+    uses: Arc<AtomicUsize>,
+}
+
+async fn pass(from: TcpStream, to: String, most: usize, received: Arc<AtomicUsize>) -> std::io::Result<()> {
+    let (mut near_in, mut near_out) = from.into_split();
+    let (mut far_in, mut far_out) = TcpStream::connect(to).await?.into_split();
+    let sending = tokio::spawn(async move { tokio::io::copy(&mut near_in, &mut far_out).await });
+    let (mut part, mut passed) = (vec![0; 16 << 10], 0);
+    while passed < most {
+        let size = far_in.read(&mut part).await?;
+        if size == 0 {
+            break;
+        }
+        near_out.write_all(&part[..size]).await?;
+        passed += size;
+        received.fetch_add(size, Ordering::SeqCst);
+    }
+    sending.abort();
+    Ok(())
+}
+
+impl Office {
+    fn wire(&self, limits: &'static [usize]) -> TestResult<Wire> {
+        let to = self.server.url.trim_start_matches("https://").to_string();
+        let listener = self.runtime.block_on(TcpListener::bind("127.0.0.1:0"))?;
+        let wire = Wire {
+            address: format!("https://{}", listener.local_addr()?),
+            received: Arc::default(),
+            uses: Arc::default(),
+        };
+        let (received, uses) = (Arc::clone(&wire.received), Arc::clone(&wire.uses));
+        self.runtime.spawn(async move {
+            while let Ok((from, _)) = listener.accept().await {
+                let most = limits.get(uses.fetch_add(1, Ordering::SeqCst)).copied();
+                tokio::spawn(pass(from, to.clone(), most.unwrap_or(usize::MAX), Arc::clone(&received)));
+            }
+        });
+        Ok(wire)
+    }
+
+    fn clone_over(&self, wire: &Wire, who: &Worker, folder: &str) -> TestResult<Workspace> {
+        let identity = Identity::Account {
+            name: who.name.clone(),
+            key: Arc::clone(&who.key),
+        };
+        let client = Client::new(&wire.address, &self.server.roots, Transport::Http2, identity)?;
+        let remote = Arc::new(Remote::new(client, self.runtime.handle().clone(), "ana", "app"));
+        let (root, address) = (self.dir.path().join(folder), self.address());
+        Ok(Workspace::clone_into(&root, &remote, &address, &who.name, None, Vec::new(), 1)?.0)
+    }
+}
+
+#[test]
+fn a_broken_fetch_goes_on_where_it_stopped() -> TestResult {
+    const FILES: usize = 40;
+    const SIZE: usize = 200_000;
+    const WHOLE: usize = FILES * SIZE;
+    let office = Office::open()?;
+    let ana = office.worker("ana")?;
+    let mut anas = office.found(&ana)?;
+    for number in 0..FILES {
+        let mut noise = vec![0; SIZE];
+        oaktree_crypto::fill_random(&mut noise)?;
+        fs::write(anas.ws.root().join(format!("noise{number}")), noise)?;
+    }
+    ana.commit(&mut anas, "last", "last\n")?;
+    anas.ws.land(&anas.remote, None, ana.act())?;
+    let same = |ws: &Workspace| -> TestResult {
+        for number in 0..FILES {
+            let name = format!("noise{number}");
+            assert!(fs::read(ws.root().join(&name))? == fs::read(anas.ws.root().join(&name))?, "{name}");
+        }
+        Ok(())
+    };
+
+    let twice = office.wire(&[WHOLE / 3, WHOLE / 3])?;
+    same(&office.clone_over(&twice, &ana, "twice")?)?;
+    assert!(twice.uses.load(Ordering::SeqCst) >= 3, "it was never cut off");
+    let received = twice.received.load(Ordering::SeqCst);
+    assert!(received < WHOLE * 5 / 4, "{received} bytes for {WHOLE}");
+
+    let cut = office.wire(&[WHOLE / 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
+    assert!(office.clone_over(&cut, &ana, "later").is_err(), "a clone that was cut off says so");
+    let whole = office.wire(&[])?;
+    same(&office.clone_over(&whole, &ana, "later")?)?;
+    let received = whole.received.load(Ordering::SeqCst);
+    assert!(received < WHOLE * 3 / 4, "{received} bytes after half had arrived");
     Ok(())
 }
 

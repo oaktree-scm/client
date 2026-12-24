@@ -14,6 +14,7 @@ use tempfile::TempDir;
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Files = BTreeMap<String, Vec<u8>>;
 
+const LATER: i64 = 40 * 24 * 3600 * 1_000_000_000;
 const NOW: Act<'static> = Act {
     signer: None,
     timestamp_ns: 5,
@@ -336,6 +337,60 @@ fn stash_restore_revert_and_undo_give_everything_back() -> TestResult {
 }
 
 #[test]
+fn old_objects_nobody_can_reach_are_cleaned_up() -> TestResult {
+    let noise = |seed: u64| -> String {
+        let mut state = seed;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            char::from(b'!' + ((state >> 40) % 90) as u8)
+        };
+        (0..400_000).map(|_| next()).collect()
+    };
+    let (dir, mut ws) = new_workspace()?;
+    write(&ws, "kept", &noise(1))?;
+    commit(&mut ws, "one")?;
+    write(&ws, "kept", &noise(2))?;
+    let two = commit(&mut ws, "two")?;
+    ws.blame(None, &path("kept")?)?;
+    ws.switch("side", true, 1, false)?;
+    write(&ws, "gone", &noise(3))?;
+    let gone = commit(&mut ws, "gone")?;
+    ws.switch("main", false, 1, false)?;
+    ws.delete_branch("side", true, 1, false)?;
+
+    let full = ws.cas().total_stored_bytes();
+    ws.tidy(LATER)?;
+    assert!(ws.resolve_revision(&gone).is_ok(), "what undo can bring back stays");
+    ws.undo(1)?;
+    ws.redo(1)?;
+    for number in 0..300 {
+        ws.create_tag("again", None, number, false)?;
+        ws.delete_tag("again", number, false)?;
+    }
+    ws.tidy(2)?;
+    assert!(ws.resolve_revision(&gone).is_ok(), "new work stays for a month");
+    let collected = ws.tidy(LATER)?;
+    assert!(collected.removed > 0 && collected.freed_bytes > 200_000, "{collected:?}");
+    assert!(ws.cas().total_stored_bytes() + 200_000 < full);
+    drop(ws);
+
+    let mut ws = Workspace::open(dir.path())?;
+    assert!(ws.resolve_revision(&gone).is_err());
+    assert!(ws.fsck().is_intact());
+    assert_eq!(read(&ws, "kept")?, noise(2));
+    ws.switch(&format!("{two}~1"), false, 1, false)?;
+    assert_eq!(read(&ws, "kept")?, noise(1));
+    ws.blame(Some("main"), &path("kept")?)?;
+    ws.switch("main", false, 1, false)?;
+    write(&ws, "gone", &noise(3))?;
+    commit(&mut ws, "back")?;
+    ws.switch("main~1", false, 1, false)?;
+    ws.switch("main", false, 1, false)?;
+    assert_eq!(read(&ws, "gone")?, noise(3));
+    Ok(())
+}
+
+#[test]
 fn bisect_finds_the_change_that_broke_things() -> TestResult {
     let (_dir, mut ws) = new_workspace()?;
     let mut ids = Vec::new();
@@ -507,6 +562,10 @@ enum Step {
     Branch(u8),
     Merge(u8),
     Rebase(u8),
+    CherryPick(u8),
+    Revert,
+    Restore(String, Option<u8>),
+    Tidy,
     Stash,
     Unstash,
     Abort,
@@ -524,6 +583,10 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (0u8..3).prop_map(Step::Branch),
         2 => (0u8..3).prop_map(Step::Merge),
         2 => (0u8..3).prop_map(Step::Rebase),
+        1 => (0u8..3).prop_map(Step::CherryPick),
+        1 => Just(Step::Revert),
+        2 => (file(), prop::option::of(0u8..3)).prop_map(|(f, from)| Step::Restore(f, from)),
+        1 => Just(Step::Tidy),
         1 => Just(Step::Stash),
         1 => Just(Step::Unstash),
         1 => Just(Step::Abort),
@@ -562,6 +625,13 @@ fn run_steps(steps: &[Step]) -> TestResult {
             Step::Branch(n) => ws.create_branch(&format!("b{n}"), None, 1, false).map(drop),
             Step::Merge(n) => ws.merge(&format!("b{n}"), None, NOW).map(drop),
             Step::Rebase(n) => ws.rebase(&format!("b{n}"), NOW).map(drop),
+            Step::CherryPick(n) => ws.cherry_pick(&[&format!("b{n}")], NOW).map(drop),
+            Step::Revert => ws.revert("HEAD", NOW).map(drop),
+            Step::Restore(file, from) => {
+                let from = from.map(|n| format!("b{n}"));
+                ws.restore(&[path(file)?], from.as_deref(), 1, false).map(drop)
+            }
+            Step::Tidy => ws.tidy(LATER).map(drop),
             Step::Stash => ws.stash("s", 1, false).map(drop),
             Step::Unstash => ws.unstash(None, NOW).map(drop),
             Step::Abort => ws.abort_operation(1, false).map(drop),

@@ -563,7 +563,7 @@ impl Workspace {
                 let tree = stager.apply(Some(ours_tree), &mutations_from_ours)?;
                 self.cas().put_batch(&stager.take_pending())?;
                 let draft = OperationDraft {
-                    command: "stash pop".to_string(),
+                    command: "stash apply".to_string(),
                     timestamp_ns: act.timestamp_ns,
                     before_tree: Some(ours_tree),
                     after: Checkpoint {
@@ -589,7 +589,7 @@ impl Workspace {
                 ..
             } => {
                 let halt = Halt {
-                    command: "stash pop".to_string(),
+                    command: "stash apply".to_string(),
                     action: PendingAction::Unstash { stash_ref },
                     message: changeset.message,
                     base: origin.head,
@@ -693,7 +693,7 @@ impl Workspace {
             PendingAction::Unstash { stash_ref } => {
                 let from = self.get_ref(stash_ref)?;
                 self.execute(OperationDraft {
-                    command: "stash pop --continue".to_string(),
+                    command: "stash apply --continue".to_string(),
                     timestamp_ns: act.timestamp_ns,
                     before_tree: None,
                     after: Checkpoint {

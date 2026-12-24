@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use oaktree_core::{Changeset, Contribution, FileMutation, RepoPath};
 use oaktree_crypto::{HybridKeypair, ObjectId};
@@ -46,7 +46,7 @@ impl<'a> CommitOptions<'a> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitReport {
-    pub branch: String,
+    pub branch: Option<String>,
     pub changeset_id: ObjectId,
     pub tree_manifest_id: Option<ObjectId>,
     pub mutated_files: usize,
@@ -124,7 +124,7 @@ impl Workspace {
                 continue;
             };
             let mut entry = observed;
-            if store && !self.cas().contains(&observed.blob_id) {
+            if store && !self.cas().has_whole_blob(&observed.blob_id)? {
                 let full = self.root().join(path.as_str());
                 let bytes = read_content(&full, observed.mode).at(&full)?;
                 let (blob_id, objects) = self.cas().encode_blob(&bytes);
@@ -239,8 +239,9 @@ impl Workspace {
             signer: options.signer,
             helpers: options.helpers,
         })?;
+        let on_branch = self.state().detached_at.is_none();
         let report = CommitReport {
-            branch: self.state().active_branch.clone(),
+            branch: on_branch.then(|| self.state().active_branch.clone()),
             changeset_id: changeset.changeset_id(),
             tree_manifest_id: snapshot.tree,
             mutated_files: changeset.mutations.len(),
@@ -341,6 +342,17 @@ impl Workspace {
         self.create_ref("tag create", tag_ref(name), target, timestamp_ns, dry_run)
     }
 
+    pub fn on_no_branch(
+        &self,
+        tip: &ObjectId,
+        except: Option<&str>,
+    ) -> Result<Vec<ObjectId>, WorkspaceError> {
+        let mut refs = self.list_refs("")?;
+        refs.retain(|(name, _)| !name.starts_with("stash/") && Some(name.as_str()) != except);
+        let tips: Vec<ObjectId> = refs.into_iter().map(|(_, id)| id).collect();
+        Ok(self.derivation().ahead_of(tip, &tips)?)
+    }
+
     pub fn delete_branch(
         &mut self,
         name: &str,
@@ -355,17 +367,8 @@ impl Workspace {
         if name == self.state().active_branch {
             return Err(WorkspaceError::BranchInUse(name));
         }
-        if !force {
-            let mut kept = false;
-            for (other, tip) in self.list_refs("")? {
-                if other != name && self.derivation().is_ancestor(&target, &tip)? {
-                    kept = true;
-                    break;
-                }
-            }
-            if !kept {
-                return Err(WorkspaceError::UnmergedBranch(name));
-            }
+        if !force && !self.on_no_branch(&target, Some(&name))?.is_empty() {
+            return Err(WorkspaceError::UnmergedBranch(name));
         }
         self.delete_ref("branch delete", name, target, timestamp_ns, dry_run)
     }
@@ -591,21 +594,17 @@ impl Workspace {
         let head_tree = self.tree_of(self.current_head()?)?;
         let source_files = self.visible_entries(self.state(), source_tree)?;
         let head_files = self.visible_entries(self.state(), head_tree)?;
-        let mut wanted = BTreeMap::new();
+        let mut wanted: BTreeMap<RepoPath, Option<FileEntry>> = source_files
+            .keys()
+            .chain(head_files.keys())
+            .map(|path| (path.clone(), source_files.get(path).copied()))
+            .collect();
         for path in paths {
-            let mut found = false;
-            let known: BTreeSet<&RepoPath> =
-                source_files.keys().chain(head_files.keys()).collect();
-            for candidate in known {
-                if candidate.matches_prefix(path) {
-                    found = true;
-                    wanted.insert(candidate.clone(), source_files.get(candidate).copied());
-                }
-            }
-            if !found {
+            if !wanted.keys().any(|known| known.matches_prefix(path)) {
                 return Err(WorkspaceError::PathNotFound(path.clone()));
             }
         }
+        wanted.retain(|known, _| paths.is_empty() || paths.iter().any(|path| known.matches_prefix(path)));
         self.restore_entries("restore", &wanted, self.state().clone(), timestamp_ns, dry_run)
     }
 

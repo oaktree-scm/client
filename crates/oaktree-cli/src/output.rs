@@ -32,6 +32,7 @@ pub struct Report {
     pub text: String,
     pub raw: Option<Vec<u8>>,
     pub next: Vec<String>,
+    pub warnings: Vec<String>,
     pub exit: Exit,
 }
 
@@ -55,11 +56,15 @@ impl Report {
     }
 
     pub fn envelope(&self) -> Value {
-        json!({
+        let mut envelope = json!({
             "ok": self.exit == Exit::Fine,
             "result": self.result,
             "next": self.next,
-        })
+        });
+        if !self.warnings.is_empty() {
+            envelope["warnings"] = json!(self.warnings);
+        }
+        envelope
     }
 
     pub fn readable(&self) -> String {

@@ -3,6 +3,7 @@ pub mod integrate;
 pub mod local;
 pub mod state;
 pub mod sync;
+mod tidy;
 mod transition;
 pub mod virtual_files;
 pub mod workspace;
@@ -16,7 +17,7 @@ pub use integrate::{
     Act, BisectMark, IntegrationReport, IntegrationResult, Resolution,
 };
 pub use local::{CommitOptions, CommitReport, Helper, StashEntry};
-pub use state::{HydrationMode, Operation, RemoteAddress, WorkspaceConfig, WorkspaceState};
+pub use state::{HydrationMode, Operation, RemoteAddress, WorkspaceConfig, WorkspaceState, tag_ref};
 pub use sync::{LandedLocally, SyncReport};
 pub use workspace::{ChangesetSummary, Workspace, WorkspaceDiffFile, WorkspaceStatus};
 

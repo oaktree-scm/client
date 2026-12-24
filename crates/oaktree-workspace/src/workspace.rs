@@ -45,6 +45,7 @@ pub struct WorkspaceStatus {
     pub modified: Vec<RepoPath>,
     pub deleted: Vec<RepoPath>,
     pub untrackable: Vec<String>,
+    pub nested: Vec<String>,
     pub in_progress: Option<String>,
     pub unresolved: Vec<RepoPath>,
 }
@@ -101,6 +102,7 @@ pub struct WorkspaceDiffFile {
 pub struct WorkingChanges {
     pub changed: Changes,
     pub untrackable: Vec<String>,
+    pub nested: Vec<String>,
 }
 
 pub struct OperationDraft {
@@ -121,7 +123,7 @@ pub struct Workspace {
     preserved: Vec<RepoPath>,
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, WorkspaceError> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, WorkspaceError> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -135,7 +137,7 @@ fn missing(name: &str) -> WorkspaceError {
     WorkspaceError::Corrupt(format!("{name} is missing"))
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), WorkspaceError> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), WorkspaceError> {
     Ok(write_file_atomic(path, &serde_json::to_vec_pretty(value)?)?)
 }
 
@@ -425,6 +427,10 @@ impl Workspace {
         Ok(entries)
     }
 
+    pub(crate) fn kept_file(&self, name: &str) -> PathBuf {
+        self.oak_dir.join(name)
+    }
+
     fn dircache_path(&self) -> PathBuf {
         self.oak_dir.join(DIRCACHE_FILE)
     }
@@ -441,6 +447,7 @@ impl Workspace {
         let WorkingTree {
             files,
             mut untrackable,
+            nested,
         } = cache.scan(
             &self.root,
             &self.root,
@@ -484,6 +491,7 @@ impl Workspace {
         Ok(WorkingChanges {
             changed,
             untrackable,
+            nested,
         })
     }
 
@@ -502,6 +510,7 @@ impl Workspace {
             modified: Vec::new(),
             deleted: Vec::new(),
             untrackable: changes.untrackable,
+            nested: changes.nested,
             in_progress: pending.map(|p| p.command.clone()),
             unresolved: pending
                 .map(|p| p.unresolved.iter().cloned().collect())

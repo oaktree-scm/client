@@ -37,6 +37,7 @@ pub struct LandedLocally {
     pub uploaded_objects: u64,
     pub report: LandReport,
     pub updated_files: bool,
+    pub not_synced: Option<String>,
 }
 
 struct Upstream {
@@ -127,10 +128,27 @@ impl Workspace {
         Ok(None)
     }
 
-    fn take_in(&mut self, upstream: &Upstream, now_ns: i64) -> Result<(), WorkspaceError> {
+    pub fn connect_to(&mut self, author: String, address: RemoteAddress, now_ns: i64) -> Result<(), WorkspaceError> {
+        let place = |held: &RemoteAddress| (held.server.clone(), held.org.clone(), held.repo.clone());
+        if self.config().remote.as_ref().map(place) != Some(place(&address)) {
+            for (name, _) in self.list_refs(TRACKING)? {
+                self.set_tracking_ref(&name, None, now_ns)?;
+            }
+        }
+        self.update_config(WorkspaceConfig {
+            author,
+            remote: Some(address),
+        })
+    }
+
+    fn take_in(&mut self, upstream: &Upstream, act: Act<'_>) -> Result<(), WorkspaceError> {
+        let now_ns = act.timestamp_ns;
         let history = &upstream.history;
         self.derivation().learn(history.changes.clone())?;
         self.derivation().record_tree(&history.head, &history.tree)?;
+        if act.dry_run {
+            return Ok(());
+        }
         self.set_tracking_ref(
             &format!("{TRACKING}{}", branch_ref(&upstream.branch)),
             Some(history.head),
@@ -219,7 +237,7 @@ impl Workspace {
                 waiting_to_land: self.unlanded()?.len(),
             });
         };
-        self.take_in(&upstream, act.timestamp_ns)?;
+        self.take_in(&upstream, act)?;
         let onto = upstream.history.head;
         let report = |outcome: IntegrationReport, waiting: usize| SyncReport {
             follows: Some(upstream.branch.clone()),
@@ -367,7 +385,7 @@ impl Workspace {
         self.require_idle()?;
         let (branch, stack) = match self.upstream(remote, &self.published()?, onto)? {
             Some(upstream) => {
-                self.take_in(&upstream, act.timestamp_ns)?;
+                self.take_in(&upstream, act)?;
                 let head = self.require_head()?;
                 let stack = self.derivation().ahead_of(&head, &[upstream.history.head])?;
                 (onto.map_or(upstream.branch, str::to_string), stack)
@@ -408,6 +426,7 @@ impl Workspace {
             uploaded_objects,
             report: remote.try_out("change.land", input, act.dry_run)?,
             updated_files: false,
+            not_synced: None,
             changes,
         };
         let is_there = matches!(
@@ -417,8 +436,7 @@ impl Workspace {
         if is_there && is_followed && !act.dry_run {
             match self.sync(remote, act) {
                 Ok(report) => landed.updated_files = report.outcome.is_clean(),
-                Err(WorkspaceError::LocalChanges(_)) => {}
-                Err(error) => return Err(error),
+                Err(error) => landed.not_synced = Some(error.to_string()),
             }
         }
         Ok(landed)
@@ -428,16 +446,18 @@ impl Workspace {
         &self,
         remote: &Remote,
         name: &str,
-        now_ns: i64,
+        act: Act<'_>,
     ) -> Result<Option<ObjectId>, WorkspaceError> {
         let Some(history) = remote.history(name, &[], HISTORY_AT_ONCE)? else {
             return Ok(None);
         };
         self.derivation().learn(history.changes)?;
         self.derivation().record_tree(&history.head, &history.tree)?;
-        if name.parse::<ObjectId>().is_err() && remote.history(&branch_ref(name), &[], 1)?.is_some() {
+        if !act.dry_run
+            && name.parse::<ObjectId>().is_err()
+            && remote.history(&branch_ref(name), &[], 1)?.is_some() {
             let tracking = format!("{TRACKING}{}", branch_ref(name));
-            self.set_tracking_ref(&tracking, Some(history.head), now_ns)?;
+            self.set_tracking_ref(&tracking, Some(history.head), act.timestamp_ns)?;
         }
         match self.cas().bring(&[history.head]) {
             Ok(()) => Ok(Some(history.head)),

@@ -4,13 +4,13 @@ use crate::home::helper;
 use crate::output::{Exit, Report};
 use crate::session::{Desk, Session};
 use crate::text;
-use oaktree_client::now_ns;
+use oaktree_client::{now_ns, time_text};
 use oaktree_client::remote::Remote;
 use oaktree_crypto::ObjectId;
 use oaktree_platform::operation::Page;
 use oaktree_platform::pipeline_spec::{PROJECT_FILE, ProjectFile};
 use oaktree_platform::refs::RefInfo;
-use oaktree_workspace::{CommitOptions, HydrationMode, Workspace, WorkspaceError};
+use oaktree_workspace::{CommitOptions, HydrationMode, Workspace, WorkspaceError, tag_ref};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -102,18 +102,27 @@ pub fn commit(
         timestamp_ns: act.timestamp_ns,
         dry_run: act.dry_run,
     })?;
+    let place = match &report.branch {
+        Some(name) => format!("on {}", text::branch(name)),
+        None => "on no branch".to_string(),
+    };
     let text = format!(
-        "committed {} on {} as {}{}",
+        "committed {} {place} as {}{}",
         text::plural(report.mutated_files, "file"),
-        text::branch(&report.branch),
         text::short(&report.changeset_id),
         if report.signed_post_quantum { "" } else { " (unsigned: not signed in)" },
     );
     let mut done = Report::new(&report, text)?;
+    if desk.remote.is_none() {
+        done = desk.tidied(session, done);
+    }
     if let Some(problem) = project_file_problem(desk.ws.root()) {
         done.text = format!("{}\nno pipeline can run: {problem}", done.text);
         done.result["project_file_problem"] = json!(problem);
         done = done.then("oak guide pipelines");
+    }
+    if report.branch.is_none() {
+        return Ok(desk.finish(session, done.then("oak switch -c <branch>, to keep this work on a branch")));
     }
     let step = if desk.remote.is_some() { "oak land" } else { "oak connect <org>/<repo> --create" };
     Ok(desk.finish(session, done.then(step)))
@@ -226,7 +235,7 @@ fn list_tags(desk: &Desk) -> Done<Report> {
 }
 
 fn share_tag(session: &Session, desk: &Desk, name: &str, id: &ObjectId) -> Done<Report> {
-    let input = json!({ "name": format!("tags/{name}"), "target": id });
+    let input = json!({ "name": tag_ref(name), "target": id });
     let dry_run = session.global.dry_run;
     let _: Value = desk.connected()?.try_out("ref.set", input, dry_run).map_err(|error| {
         let error = CliError::from(error);
@@ -248,13 +257,14 @@ pub fn tag(
     let Some(name) = name else {
         return list_tags(&desk);
     };
+    let name = text::branch(&tag_ref(&name)).to_string();
     if delete {
         let was = desk.ws.delete_tag(&name, now_ns(), dry_run)?;
         let text = format!("deleted tag {name}, which was at {}", text::short(&was));
         let report = Report::new(&json!({ "deleted": name, "change": was }), text)?;
         return Ok(desk.finish(session, report));
     }
-    let held = desk.ws.get_ref(&format!("tags/{name}"))?;
+    let held = desk.ws.get_ref(&tag_ref(&name))?;
     let id = match held.filter(|_| share && at.is_none()) {
         Some(id) => id,
         None => {
@@ -275,6 +285,8 @@ pub fn tag(
 pub fn switch(session: &Session, target: &str, create: bool) -> Done<Report> {
     let mut desk = session.desk()?;
     let dry_run = session.global.dry_run;
+    let target = target.strip_prefix("heads/").unwrap_or(target);
+    let left = desk.ws.state().detached_at.filter(|_| !create);
     let mut there = target.to_string();
     if !create && target != text::branch(&desk.ws.state().active_branch) {
         there = desk.find(target)?;
@@ -300,24 +312,32 @@ pub fn switch(session: &Session, target: &str, create: bool) -> Done<Report> {
         text::branch(&state.active_branch).to_string()
     };
     let id = at.as_ref().map(|id| format!(" at {}", text::short(id))).unwrap_or_default();
+    let loose = match left.filter(|left| at.as_ref() != Some(left)) {
+        Some(left) => desk.ws.on_no_branch(&left, None)?,
+        None => Vec::new(),
+    };
     let result = json!({
         "branch": (!detached).then(|| text::branch(&state.active_branch)),
         "change": at,
+        "left_on_no_branch": loose,
     });
     let text = if dry_run {
         format!("switch to {target}{id}")
     } else {
         format!("now on {place}{id}")
     };
-    Ok(desk.finish(session, Report::new(&result, text)?))
+    let mut report = Report::new(&result, text)?;
+    if let Some(last) = loose.last() {
+        let count = text::plural(loose.len(), "change");
+        report.text = format!("{}\n{count} left behind on no branch, up to {}", report.text, text::short(last));
+        report = report.then(format!("oak branch <name> --at {}", text::short(last)));
+    }
+    Ok(desk.finish(session, report))
 }
 
 pub fn restore(session: &Session, paths: &[String], from: Option<String>) -> Done<Report> {
     let mut desk = session.desk()?;
-    let mut paths = session.repo_paths(desk.ws.root(), paths)?;
-    if paths.is_empty() {
-        paths = desk.ws.status()?.changed_paths();
-    }
+    let paths = session.repo_paths(desk.ws.root(), paths)?;
     let from = from.map(|from| desk.find(&from)).transpose()?;
     let changed = desk.ws.restore(&paths, from.as_deref(), now_ns(), session.global.dry_run)?;
     let text = format!("restored {}", text::plural(changed.len(), "file"));
@@ -341,7 +361,7 @@ pub fn stash(session: &Session, action: Option<StashDo>) -> Done<Report> {
             let entries = desk.ws.list_stashes()?;
             let mut text = String::new();
             for entry in &entries {
-                let when = text::time(entry.timestamp_ns);
+                let when = time_text(entry.timestamp_ns);
                 let files = text::plural(entry.files, "file");
                 let _ = writeln!(text, "{}  {when}  {files}  {}", entry.name, entry.message);
             }
@@ -370,7 +390,7 @@ pub fn undo(session: &Session, list: bool) -> Done<Report> {
         let mut text = String::new();
         for one in log.operations.iter().rev() {
             let mark = if one.undone { "  (undone)" } else { "" };
-            let _ = writeln!(text, "{}  {}  {}{mark}", one.id, text::time(one.timestamp_ns), one.command);
+            let _ = writeln!(text, "{}  {}  {}{mark}", one.id, time_text(one.timestamp_ns), one.command);
         }
         return Ok(Report::new(&log.operations, text)?);
     }

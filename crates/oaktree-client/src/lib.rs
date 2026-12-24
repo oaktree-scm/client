@@ -20,6 +20,7 @@ use oaktree_protocol::{
 use oaktree_storage::RawCasWireFrame;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,6 +99,23 @@ pub fn now_ns() -> i64 {
         .ok()
         .and_then(|since| i64::try_from(since.as_nanos()).ok())
         .unwrap_or(0)
+}
+
+pub fn time_text(ns: i64) -> String {
+    let seconds = ns.div_euclid(1_000_000_000);
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (rest / 3600, rest / 60 % 60, rest % 60);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}Z")
 }
 
 #[derive(Clone)]
@@ -460,16 +478,35 @@ impl Client {
         mut keep: impl FnMut(Vec<RawCasWireFrame>) -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
         let path = format!("/v1/repos/{org}/{repo}/objects/fetch");
-        let body = Bytes::from(serde_json::to_vec(request)?);
-        if let Some(cache) = self.cache.as_ref().filter(|c| !c.broken.load(Ordering::Relaxed)) {
-            match self.fetch_along(&cache.route, 1, &path, body.clone(), &mut keep).await {
-                Err(error) if error.is_about_the_way() => {
+        let mut left = request.clone();
+        let mut arrived = HashSet::new();
+        loop {
+            let cache = self.cache.as_ref().filter(|c| !c.broken.load(Ordering::Relaxed));
+            let (route, tries) = match cache {
+                Some(cache) => (&cache.route, 1),
+                None => (&self.main, MOST_TRIES),
+            };
+            let body = Bytes::from(serde_json::to_vec(&left)?);
+            let mut note = |frames: Vec<RawCasWireFrame>| {
+                let ids: Vec<ObjectId> = frames.iter().map(|frame| frame.id).collect();
+                keep(frames)?;
+                arrived.extend(ids);
+                Ok(())
+            };
+            let done = self.fetch_along(route, tries, &path, body, &mut note).await;
+            let asked = left.objects.len();
+            left.objects.retain(|object| !arrived.contains(&object.id));
+            match (done, cache) {
+                (Err(error), Some(cache)) if error.is_about_the_way() => {
                     cache.broken.store(true, Ordering::Relaxed);
                 }
-                done => return done,
+                (Err(error), None) if error.is_about_the_way() && left.objects.len() < asked => {}
+                (done, _) => return done,
+            }
+            if left.objects.is_empty() {
+                return Ok(());
             }
         }
-        self.fetch_along(&self.main, MOST_TRIES, &path, body, &mut keep).await
     }
 
     async fn fetch_along(

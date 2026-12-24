@@ -54,12 +54,14 @@ pub enum OnDisk {
 pub struct WorkingTree {
     pub files: BTreeMap<RepoPath, FileEntry>,
     pub untrackable: Vec<String>,
+    pub nested: Vec<String>,
 }
 
 #[derive(Default)]
 struct Walk {
     files: Vec<RepoPath>,
     untrackable: Vec<String>,
+    nested: Vec<String>,
 }
 
 impl DirCache {
@@ -161,6 +163,7 @@ impl DirCache {
         let mut tree = WorkingTree {
             files: BTreeMap::new(),
             untrackable: walk.untrackable,
+            nested: walk.nested,
         };
         for (path, state) in observed {
             let OnDisk::File { entry, stamp } = state else {
@@ -294,7 +297,11 @@ fn walk_directory(
         };
         if kind.is_dir() {
             let holds_tracked = tracked.holds_below(&path)?;
-            let foreign = ignored || full.join(".oak").is_dir();
+            let is_nested = !ignored && full.join(".oak").is_dir();
+            let foreign = ignored || is_nested;
+            if is_nested {
+                out.nested.push(joined.clone());
+            }
             if holds_tracked || !foreign {
                 let before = out.files.len();
                 walk_directory((root, rules_root), &joined, &rules, tracked, out)?;
