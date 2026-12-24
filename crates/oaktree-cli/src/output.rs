@@ -1,4 +1,4 @@
-use oaktree_core::is_trojan_bidi_or_zero_width;
+use oaktree_core::is_hidden;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, ErrorKind, Write};
@@ -86,10 +86,12 @@ pub fn next_lines(steps: &[String]) -> String {
 
 pub fn printable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut before = None;
     for ch in text.chars() {
         match ch {
+            _ if is_hidden(before.replace(ch), ch) => out.extend(ch.escape_unicode()),
             '\n' | '\t' => out.push(ch),
-            _ if ch.is_control() || is_trojan_bidi_or_zero_width(ch) => out.extend(ch.escape_unicode()),
+            _ if ch.is_control() => out.extend(ch.escape_unicode()),
             _ => out.push(ch),
         }
     }

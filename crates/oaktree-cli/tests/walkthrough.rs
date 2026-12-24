@@ -1,3 +1,6 @@
+#[path = "walkthrough/folders.rs"]
+mod folders;
+
 use oaktree_client::{Call, now_ns};
 use oaktree_server::config::Config;
 use oaktree_testing::provider::{CLIENT_ID, CLIENT_SECRET, Provider};

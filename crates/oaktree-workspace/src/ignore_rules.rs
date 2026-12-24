@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -22,7 +23,7 @@ impl IgnoreFile {
     fn parse(base: &str, text: &str) -> Result<Self, WorkspaceError> {
         let mut globs = GlobSetBuilder::new();
         let mut rules = Vec::new();
-        for (index, raw) in text.lines().enumerate() {
+        for (index, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -91,13 +92,15 @@ pub struct IgnoreRules {
 impl IgnoreRules {
     pub fn enter_directory(&self, root: &Path, relative: &str) -> Result<Self, WorkspaceError> {
         let path = root.join(relative).join(IGNORE_FILE_NAME);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self.clone()),
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) => {
+                return Ok(self.clone());
+            }
             Err(e) => return Err(e).at(&path),
         };
         let mut next = self.clone();
-        next.files.push(Arc::new(IgnoreFile::parse(relative, &text)?));
+        next.files.push(Arc::new(IgnoreFile::parse(relative, &String::from_utf8_lossy(&bytes))?));
         Ok(next)
     }
 
@@ -113,6 +116,18 @@ impl IgnoreRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_from_another_editor_still_works() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join(IGNORE_FILE_NAME), b"\xef\xbb\xbftarget/\r\n# caf\xe9\r\n*.log\r\n")?;
+        let rules = IgnoreRules::default().enter_directory(dir.path(), "")?;
+        assert!(rules.is_ignored("target", true) && rules.is_ignored("a/x.log", false));
+        assert!(!rules.is_ignored("x.txt", false));
+        fs::create_dir_all(dir.path().join("odd").join(IGNORE_FILE_NAME))?;
+        assert!(rules.enter_directory(dir.path(), "odd")?.is_ignored("odd/x.log", false));
+        Ok(())
+    }
 
     #[test]
     fn rules_follow_order_anchoring_and_directory_markers() -> Result<(), WorkspaceError> {
