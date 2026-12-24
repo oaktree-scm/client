@@ -1,16 +1,17 @@
 use crate::error::{CliError, Done, usage};
-use crate::home::ServerHome;
+use crate::home::{ServerHome, read_key};
 use crate::output::{Report, tell};
 use crate::session::Session;
 use crate::text;
-use oaktree_auth::{DeviceLoginStarted, IssuedToken, Permissions};
+use oaktree_auth::{DeviceLoginStarted, IssuedToken, KeyProof, Permissions, prove_installation};
 use oaktree_client::{Client, ClientError, Identity, now_ns};
 use oaktree_core::RepoPath;
 use oaktree_crypto::HybridKeypair;
 use oaktree_platform::accounts::WhoAmI;
 use oaktree_platform::orgs::Role;
+use oaktree_storage::write_private_file;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -311,6 +312,53 @@ pub fn agent(session: &Session, wanted: NewAgent) -> Done<Report> {
         "home": place.dir,
     });
     Ok(Report::new(&result, text)?.then(format!("to credit its help: oak commit -m <message> --helper {}", place.dir.display())))
+}
+
+fn app_proof_of(session: &Session, file: &Path, installation: &str) -> Done<(Arc<HybridKeypair>, KeyProof)> {
+    let file = session.dir()?.join(file);
+    let key = read_key(&file)?
+        .ok_or_else(|| CliError::Failed(format!("there is no key in {}", file.display())))?;
+    let proof = prove_installation(&key, installation, now_ns())?;
+    Ok((key, proof))
+}
+
+pub fn app_key(session: &Session, file: &Path) -> Done<Report> {
+    let file = session.dir()?.join(file);
+    let key = match read_key(&file)? {
+        Some(key) => key,
+        None => {
+            session.for_real("app-key")?;
+            let key = HybridKeypair::generate()?;
+            write_private_file(&file, key.to_hex().as_bytes())?;
+            Arc::new(key)
+        }
+    };
+    let public = key.public_key();
+    Ok(Report::new(&public, serde_json::to_string(&json!([public]))?)?)
+}
+
+pub fn app_proof(session: &Session, file: &Path, installation: &str) -> Done<Report> {
+    let (_, proof) = app_proof_of(session, file, installation)?;
+    Ok(Report::new(&proof, serde_json::to_string(&proof)?)?)
+}
+
+pub fn app_sign_in(session: &Session, file: &Path, installation: &str, into: &Path) -> Done<Report> {
+    session.for_real("app-key")?;
+    let (key, proof) = app_proof_of(session, file, installation)?;
+    let server = session.default_server()?;
+    let client = visitor(session, &server, &session.home.server(&server)?)?;
+    let made: IssuedToken = session.wait(client.ask("app.sign_in", json!({ "proof": proof })))?;
+    let dir = session.dir()?.join(into);
+    let home = session.home.for_agent(&dir, &server, &made.actor)?;
+    home.save_agent(&key, &made.token)?;
+    let text = format!(
+        "{} may work for {}\n  run it with  OAK_HOME={}",
+        made.actor,
+        text::how_long_until(made.expires_at_ns),
+        dir.display()
+    );
+    let result = json!({ "app": made.actor, "expires_at_ns": made.expires_at_ns, "home": dir });
+    Ok(Report::new(&result, text)?)
 }
 
 pub fn service(session: &Session, wanted: NewAgent) -> Done<Report> {

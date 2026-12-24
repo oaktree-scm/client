@@ -390,6 +390,17 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["ttl_seconds", "everywhere", "allow", "model", "harness"], help = "Make an account of the organization, which works until someone removes it")]
         lasting: bool,
     },
+    #[command(about = "Make or show the key of an app, or sign in with it")]
+    AppKey {
+        #[arg(value_name = "FILE", help = "Where the app keeps its private key; made if it isn't there")]
+        file: PathBuf,
+        #[arg(long, value_name = "INSTALLATION", help = "Make a proof for one request, good for a few minutes")]
+        prove: Option<String>,
+        #[arg(long, value_name = "INSTALLATION", conflicts_with = "prove", requires = "into", help = "Get a token to work where the app is installed")]
+        sign_in: Option<String>,
+        #[arg(long, value_name = "DIR", requires = "sign_in", help = "Folder for the token; the app runs with OAK_HOME set to it")]
+        into: Option<PathBuf>,
+    },
     #[command(about = "Show or choose a nearby cache for downloads")]
     Cache {
         #[arg(value_name = "URL", help = "https://<host>, or unix:<path> for a cache on this machine")]

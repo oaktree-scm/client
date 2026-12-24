@@ -61,14 +61,6 @@ impl Remote {
         &self.client
     }
 
-    pub fn org(&self) -> &str {
-        &self.org
-    }
-
-    pub fn repo(&self) -> &str {
-        &self.repo
-    }
-
     pub fn serve(self: &Arc<Self>, cas: &Arc<SegmentCas>) {
         if self.store.set(Arc::downgrade(cas)).is_ok() {
             cas.upstream().install(Arc::clone(self) as Arc<dyn ObjectSource>);

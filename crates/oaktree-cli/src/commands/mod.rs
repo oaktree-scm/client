@@ -181,6 +181,16 @@ pub fn run(session: &Session, command: Command) -> Done<Report> {
             address,
         } => account::recover(session, &code, address),
         Command::Whoami => account::whoami(session),
+        Command::AppKey {
+            file,
+            prove,
+            sign_in,
+            into,
+        } => match (prove, sign_in.zip(into)) {
+            (_, Some((installation, into))) => account::app_sign_in(session, &file, &installation, &into),
+            (Some(installation), None) => account::app_proof(session, &file, &installation),
+            (None, None) => account::app_key(session, &file),
+        },
         Command::Agent {
             name,
             into,

@@ -651,6 +651,39 @@ fn an_agent_has_its_own_key_and_its_help_is_credited() -> Any<()> {
 }
 
 #[test]
+fn an_app_works_where_it_is_installed_and_nowhere_else() -> Any<()> {
+    let office = Office::open()?;
+    let (ana, ben) = (office.person("ana")?, office.person("ben")?);
+    found(&ana)?;
+    ben.oak("org create tools")?.fine()?;
+    let printed = ben.oak("app-key app.key")?.fine()?.out;
+    assert_eq!(printed, ben.oak("app-key app.key")?.fine()?.out);
+    let set = "app set --org tools --display-name Checker --permissions repo.read --public-keys";
+    let app = ben.json(&format!("{set} {}", printed.trim()))?;
+    let id = app["id"].as_str().ok_or("no id")?;
+    let set = ana.json(&format!("installation set --org ana --app {id} --permissions repo.read"))?;
+    let installation = set["id"].as_str().ok_or("no installation")?;
+
+    let home = office.dir.path().join("checker");
+    let into = home.display().to_string();
+    ben.run(&["app-key", "app.key", "--sign-in", installation, "--into", &into])?.fine()?;
+    let checker = Person {
+        name: "checker".to_string(),
+        office: &office,
+        home,
+        desk: ana.desk.clone(),
+    };
+    assert!(checker.oak("file read main src/lib.rs")?.fine()?.out.contains("fn one"));
+    checker.oak("issue create --title no")?.exits(4)?;
+    let proof = ben.oak(&format!("app-key app.key --prove {installation}"))?.fine()?.out;
+    ben.run(&["app", "sign-in", "--proof", proof.trim()])?.fine()?;
+    ben.run(&["app", "sign-in", "--proof", proof.trim()])?.exits(4)?;
+    ana.oak(&format!("installation remove {installation} --org ana"))?.fine()?;
+    checker.oak("file read main src/lib.rs")?.exits(4)?;
+    Ok(())
+}
+
+#[test]
 fn tags_branches_and_undo_say_what_the_server_has() -> Any<()> {
     let office = Office::open()?;
     let (ana, ben) = (office.person("ana")?, office.person("ben")?);
