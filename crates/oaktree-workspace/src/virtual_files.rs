@@ -1,5 +1,5 @@
 use crate::state::{Checkpoint, HydrationMode, RefEdit, WorkspaceConfig, WorkspaceState};
-use crate::transition::{Change, SYNC_EACH_FILE_BELOW, stage, sync_everything};
+use crate::transition::{Change, stage};
 use crate::workspace::{WorkingChanges, Workspace};
 use crate::worktree::{DirCache, OnDisk, Tracked, WorkingTree};
 use crate::{IoContext, WorkspaceError};
@@ -7,6 +7,7 @@ use oaktree_core::{ChunkerParams, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{DirEntry, FileEntry, TreeDiffChange, TreeManifestEngine, TreeStager, View};
 use oaktree_mount::{Becomes, FileStamp, Looked, Point, Set, Step, own_files};
+use oaktree_storage::{SYNC_EACH_BELOW, sync_all_within};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
@@ -320,7 +321,7 @@ impl VirtualFiles {
         cache: &mut DirCache,
     ) -> Result<WorkingChanges, WorkspaceError> {
         let looked = self.look()?;
-        sync_everything(workspace.root())?;
+        sync_all_within(workspace.root())?;
         let head_tree = workspace.tree_of(workspace.current_head()?)?;
         let stager = TreeStager::new(workspace.cas());
         let side = |tree| Side {
@@ -401,7 +402,7 @@ impl VirtualFiles {
         if same_files && (point == looked.below || after.tree.is_none()) {
             return Ok(None);
         }
-        sync_everything(workspace.root())?;
+        sync_all_within(workspace.root())?;
         let stager = TreeStager::new(workspace.cas());
         let planner = Planner {
             own: own_files(&self.dir),
@@ -448,7 +449,7 @@ impl VirtualFiles {
     ) -> Result<Vec<RepoPath>, WorkspaceError> {
         let Move { point, hidden, plan } = wanted;
         fs::create_dir_all(scratch).at(scratch)?;
-        let sync_each = plan.stage.len() < SYNC_EACH_FILE_BELOW;
+        let sync_each = plan.stage.len() < SYNC_EACH_BELOW;
         for (at, part) in plan.stage.chunks(TOGETHER).enumerate() {
             let blobs: Vec<ObjectId> = part.iter().map(|(_, file)| file.blob_id).collect();
             workspace.cas().bring_blobs(&blobs)?;
@@ -458,7 +459,7 @@ impl VirtualFiles {
             })?;
         }
         if !sync_each {
-            sync_everything(scratch)?;
+            sync_all_within(scratch)?;
         }
         let mut sets = plan.sets;
         for set in &mut sets {
@@ -542,7 +543,7 @@ impl Workspace {
         if kept.exists() {
             return Err(taken(&kept));
         }
-        fs::create_dir_all(root).at(root)?;
+        oaktree_storage::make_dir(root).at(root)?;
         if fs::read_dir(root).at(root)?.next().is_some() {
             return Err(taken(root));
         }
@@ -556,6 +557,7 @@ impl Workspace {
             let link = place.join(".oak");
             symlink(Path::new("..").join(&hidden), &link).at(&link)?;
         }
+        sync_all_within(&kept)?;
         Ok(kept)
     }
 }

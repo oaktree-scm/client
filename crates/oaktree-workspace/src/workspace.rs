@@ -161,7 +161,7 @@ impl Workspace {
         let ignore_file = root.join(IGNORE_FILE_NAME);
         if !ignore_file.exists() {
             if !dry_run {
-                fs::create_dir_all(root).at(root)?;
+                oaktree_storage::make_dir(root).at(root)?;
                 write_file_atomic(&ignore_file, DEFAULT_IGNORE_FILE.as_bytes())?;
             }
             created.push(ignore_file);
@@ -184,7 +184,7 @@ impl Workspace {
         if oak_dir.exists() {
             return Err(WorkspaceError::AlreadyInitialized(root.display().to_string()));
         }
-        fs::create_dir_all(root).at(root)?;
+        oaktree_storage::make_dir(root).at(root)?;
         let staging = tempfile::Builder::new()
             .prefix(".oak.partial.")
             .tempdir_in(root)

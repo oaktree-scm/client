@@ -3,14 +3,13 @@ use oaktree_auth::{CapabilityToken, IssuedToken};
 use oaktree_client::SOCKET;
 use oaktree_core::Contribution;
 use oaktree_crypto::{HybridKeypair, TrustedRoots};
-use oaktree_storage::write_private_file;
+use oaktree_storage::{make_private_dir, write_private_file};
 use oaktree_workspace::Helper;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::env;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use url::Url;
@@ -54,7 +53,7 @@ fn read_if_there(path: &Path) -> Done<Option<Vec<u8>>> {
 }
 
 fn private_dir(path: &Path) -> Done<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(path).at(path)
+    make_private_dir(path).at(path)
 }
 
 pub fn read_key(path: &Path) -> Done<Option<Arc<HybridKeypair>>> {

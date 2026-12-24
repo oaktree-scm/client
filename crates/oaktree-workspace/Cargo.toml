@@ -22,7 +22,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 ciborium = { workspace = true }
 globset = { workspace = true }
-rustix = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]

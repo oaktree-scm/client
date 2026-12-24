@@ -7,14 +7,13 @@ use oaktree_core::{FileMode, RepoPath, validate_safe_symlink_target};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::FileEntry;
 use oaktree_mount::FileStamp;
-use oaktree_storage::{SegmentCas, sync_dir};
+use oaktree_storage::{SYNC_EACH_BELOW, SegmentCas, sync_all_within, sync_dirs};
 use rayon::prelude::*;
 use crate::worktree::{DirCache, OnDisk};
 use crate::{IoContext, WorkspaceError};
 
 const MAX_BATCH_FILES: usize = 1024;
 const MAX_BATCH_BYTES: u64 = 256 * 1024 * 1024;
-pub const SYNC_EACH_FILE_BELOW: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Change {
@@ -125,13 +124,15 @@ impl<'a> Transition<'a> {
     pub fn apply(&self, cache: &mut DirCache) -> Result<Vec<RepoPath>, WorkspaceError> {
         let plan = self.plan(cache)?;
         let mut preserved = plan.blocked;
+        let mut touched_directories = BTreeSet::new();
         for (path, state) in plan.settled {
+            let place = self.root.join(path.as_str());
+            touched_directories.extend(place.parent().map(Path::to_path_buf));
             match state {
                 Some((entry, stamp)) => cache.record(path.clone(), stamp, entry.blob_id),
                 None => cache.forget(path),
             }
         }
-        let mut touched_directories = BTreeSet::new();
         for (path, expected) in plan.deletes {
             let full = self.root.join(path.as_str());
             if FileStamp::at(&full) != Some(expected) {
@@ -148,15 +149,7 @@ impl<'a> Transition<'a> {
             self.write_batch(batch, cache, &mut preserved, &mut touched_directories)?;
             remaining = rest;
         }
-        if touched_directories.len() < SYNC_EACH_FILE_BELOW {
-            for directory in &touched_directories {
-                if directory.is_dir() {
-                    sync_dir(directory)?;
-                }
-            }
-        } else {
-            sync_everything(self.root)?;
-        }
+        sync_dirs(self.root, touched_directories.iter().map(PathBuf::as_path))?;
         Ok(preserved.into_iter().collect())
     }
 
@@ -167,7 +160,7 @@ impl<'a> Transition<'a> {
         preserved: &mut BTreeSet<RepoPath>,
         touched_directories: &mut BTreeSet<PathBuf>,
     ) -> Result<(), WorkspaceError> {
-        let sync_each = batch.len() < SYNC_EACH_FILE_BELOW;
+        let sync_each = batch.len() < SYNC_EACH_BELOW;
         let blobs: Vec<ObjectId> = batch.iter().map(|write| write.entry.blob_id).collect();
         self.cas.bring_blobs(&blobs)?;
         fs::create_dir_all(self.scratch).at(self.scratch)?;
@@ -181,7 +174,7 @@ impl<'a> Transition<'a> {
             })
             .collect::<Result<_, WorkspaceError>>()?;
         if !sync_each {
-            sync_everything(self.root)?;
+            sync_all_within(self.root)?;
         }
         for (write, staged) in batch.iter().zip(staged) {
             let full = self.root.join(write.path.as_str());
@@ -228,11 +221,6 @@ impl<'a> Transition<'a> {
         current.to_path_buf()
     }
 
-}
-
-pub fn sync_everything(within: &Path) -> Result<(), WorkspaceError> {
-    let directory = File::open(within).at(within)?;
-    rustix::fs::syncfs(&directory).map_err(std::io::Error::from).at(within)
 }
 
 pub fn stage(
