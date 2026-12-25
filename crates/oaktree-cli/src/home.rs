@@ -1,6 +1,6 @@
 use crate::error::{At, CliError, Done};
-use oaktree_auth::{CapabilityToken, IssuedToken};
-use oaktree_client::SOCKET;
+use oaktree_auth::CapabilityToken;
+use oaktree_client::{HeldSession, SOCKET};
 use oaktree_core::Contribution;
 use oaktree_crypto::{HybridKeypair, TrustedRoots};
 use oaktree_storage::{make_private_dir, write_private_file};
@@ -175,11 +175,11 @@ impl ServerHome {
         Ok(Arc::new(key))
     }
 
-    pub fn session(&self) -> Option<IssuedToken> {
+    pub fn session(&self) -> Option<HeldSession> {
         self.read(SESSION).ok().flatten()
     }
 
-    pub fn save_session(&self, session: &IssuedToken) -> Done<()> {
+    pub fn save_session(&self, session: &HeldSession) -> Done<()> {
         self.write(SESSION, &serde_json::to_vec(session)?)
     }
 

@@ -2,9 +2,9 @@ use crate::args::Global;
 use crate::error::{At, CliError, Done, usage};
 use crate::home::{Account, Home, ServerHome, read_key};
 use crate::output::Report;
-use oaktree_auth::{CapabilityToken, IssuedToken};
+use oaktree_auth::CapabilityToken;
 use oaktree_client::remote::Remote;
-use oaktree_client::{Client, ClientError, Identity, SOCKET, Transport, now_ns};
+use oaktree_client::{Client, ClientError, HeldSession, Identity, SOCKET, Transport, now_ns};
 use oaktree_core::RepoPath;
 use oaktree_crypto::{HybridKeypair, ObjectId, TrustedRoots};
 use oaktree_merge::Signer;
@@ -24,7 +24,7 @@ pub struct Who {
 struct Connection {
     client: Arc<Client>,
     home: ServerHome,
-    resumed: Option<IssuedToken>,
+    resumed: Option<HeldSession>,
     keeps_session: bool,
 }
 

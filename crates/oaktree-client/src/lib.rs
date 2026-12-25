@@ -8,8 +8,8 @@ use http::{HeaderMap, Method, Request, StatusCode, header};
 pub use dial::{first_to_answer, outside_addresses};
 pub use link::{Payload, Reply};
 use link::Link;
-use oaktree_auth::{DpopProof, IssuedToken, KeyProof, random_id};
-use oaktree_crypto::{HybridKeypair, ObjectId, TrustedRoots};
+use oaktree_auth::{DpopProof, IssuedToken, KeyProof, ProofKey, ProofKeyRequest, random_id};
+use oaktree_crypto::{HybridKemKeypair, HybridKeypair, ObjectId, SealedEnvelope, TrustedRoots};
 use oaktree_platform::operation::Spec;
 use oaktree_platform::registry;
 use oaktree_platform::runners::RUNNER_SIGN_IN;
@@ -19,10 +19,11 @@ use oaktree_protocol::{
 };
 use oaktree_storage::RawCasWireFrame;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -31,6 +32,8 @@ const KEPT_AT_ONCE: usize = 8 << 20;
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 const LARGEST_ANSWER: usize = 64 << 20;
 const RENEW_BEFORE_NS: i64 = 60_000_000_000;
+const SIGNED_BEFORE_ASKING: u32 = 2;
+const PROOF_KEYS: &str = "/v1/tokens/proof-key";
 const UPLOAD_BATCH: usize = 16 << 20;
 pub const SOCKET: &str = "unix:";
 
@@ -186,11 +189,42 @@ struct Shortcut {
     broken: AtomicBool,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldSession {
+    #[serde(flatten)]
+    pub issued: IssuedToken,
+    #[serde(default)]
+    pub proof_key: Option<ProofKey>,
+}
+
+#[derive(Default)]
+struct Proving {
+    token: String,
+    signed: u32,
+    asked: bool,
+    key: Option<ProofKey>,
+}
+
+impl Proving {
+    fn with(&mut self, token: &str) -> &mut Self {
+        if self.token != token {
+            *self = Self {
+                token: token.to_string(),
+                ..Self::default()
+            };
+        }
+        self
+    }
+}
+
+type Credentials = (String, Option<Arc<HybridKeypair>>);
+
 pub struct Client {
     main: Route,
     cache: Option<Shortcut>,
     identity: Identity,
     session: Mutex<Option<IssuedToken>>,
+    proving: Mutex<Proving>,
 }
 
 pub struct Call<'a> {
@@ -259,6 +293,7 @@ impl Client {
             cache: None,
             identity,
             session: Mutex::new(None),
+            proving: Mutex::default(),
         })
     }
 
@@ -278,24 +313,103 @@ impl Client {
         self.main.address()
     }
 
-    pub fn session(&self) -> Option<IssuedToken> {
+    fn issued(&self) -> Option<IssuedToken> {
         self.session.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn resume_session(&self, session: Option<IssuedToken>) {
-        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = session;
+    fn proving(&self) -> MutexGuard<'_, Proving> {
+        self.proving.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn session(&self) -> Option<HeldSession> {
+        let issued = self.issued()?;
+        let proof_key = self.proving().with(&issued.token).key.clone();
+        Some(HeldSession { issued, proof_key })
+    }
+
+    pub fn resume_session(&self, session: Option<HeldSession>) {
+        let (issued, key) = match session {
+            Some(held) => (Some(held.issued), held.proof_key),
+            None => (None, None),
+        };
+        *self.proving() = Proving {
+            token: issued.as_ref().map(|issued| issued.token.clone()).unwrap_or_default(),
+            key,
+            ..Proving::default()
+        };
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = issued;
+    }
+
+    fn prove(
+        &self,
+        key: &HybridKeypair,
+        call: &Call<'_>,
+        token: &str,
+    ) -> Result<String, ClientError> {
+        let quick = {
+            let mut proving = self.proving();
+            let proving = proving.with(token);
+            if proving.key.is_none() {
+                proving.signed = proving.signed.saturating_add(1);
+            }
+            proving.key.clone()
+        };
+        let method = call.method.as_str();
+        Ok(match quick {
+            Some(quick) => quick.prove(method, call.path, token, now_ns())?,
+            None => DpopProof::create(key, method, call.path, token, now_ns())?.encode_header()?,
+        })
+    }
+
+    async fn prove_quickly_from_now_on(&self, credentials: &Credentials) {
+        let (token, Some(key)) = credentials else {
+            return;
+        };
+        {
+            let mut proving = self.proving();
+            let proving = proving.with(token);
+            if proving.asked || proving.key.is_some() || proving.signed < SIGNED_BEFORE_ASKING {
+                return;
+            }
+            proving.asked = true;
+        }
+        let answer = self.ask_for_proof_key(credentials, key).await;
+        let mut proving = self.proving();
+        if proving.token != *token {
+            return;
+        }
+        match answer {
+            Ok(quick) => proving.key = Some(quick),
+            Err(error) => {
+                proving.signed = 0;
+                proving.asked = !error.worth_retrying();
+            }
+        }
+    }
+
+    async fn ask_for_proof_key(
+        &self,
+        credentials: &Credentials,
+        key: &HybridKeypair,
+    ) -> Result<ProofKey, ClientError> {
+        let ours = HybridKemKeypair::generate()?;
+        let request = ProofKeyRequest::sign(key, &credentials.0, ours.public_key())?;
+        let call = Call::post(PROOF_KEYS, "application/json", serde_json::to_vec(&request)?);
+        let answer = self.try_once(&self.main, &call, Some(credentials)).await?;
+        let sealed: SealedEnvelope = read_json(answer).await?;
+        Ok(ProofKey::open(&credentials.0, &ours, &sealed)?)
     }
 
     async fn credentials(
         &self,
         renew: bool,
-    ) -> Result<Option<(String, Option<Arc<HybridKeypair>>)>, ClientError> {
+    ) -> Result<Option<Credentials>, ClientError> {
         if let Identity::Token { token, key } = &self.identity {
             return Ok(Some((token.clone(), key.clone())));
         }
         let key = self.identity.key().cloned();
         let fresh = |held: &IssuedToken| held.expires_at_ns > now_ns() + RENEW_BEFORE_NS;
-        if !renew && let Some(held) = self.session().filter(fresh) {
+        if !renew && let Some(held) = self.issued().filter(fresh) {
             return Ok(Some((held.token, key)));
         }
         let Some((path, proof)) = self.identity.sign_in()? else {
@@ -309,7 +423,7 @@ impl Client {
         let answer = self.try_once(&self.main, &call, None).await?;
         let issued: IssuedToken = read_json(answer).await?;
         let token = issued.token.clone();
-        self.resume_session(Some(issued));
+        self.resume_session(Some(HeldSession { issued, proof_key: None }));
         Ok(Some((token, key)))
     }
 
@@ -321,7 +435,7 @@ impl Client {
         &self,
         route: &Route,
         call: &Call<'_>,
-        credentials: Option<&(String, Option<Arc<HybridKeypair>>)>,
+        credentials: Option<&Credentials>,
     ) -> Result<Reply, ClientError> {
         let address = format!("{}{}", route.address(), call.path);
         let mut request = Request::builder().method(call.method.clone()).uri(address);
@@ -331,9 +445,7 @@ impl Client {
         if let Some((token, key)) = credentials {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
             if let Some(key) = key {
-                let proof =
-                    DpopProof::create(key, call.method.as_str(), call.path, token, now_ns())?;
-                request = request.header(PROOF, proof.encode_header()?);
+                request = request.header(PROOF, self.prove(key, call, token)?);
             }
         }
         let request = request
@@ -366,6 +478,9 @@ impl Client {
                 } else {
                     None
                 };
+                if let Some(credentials) = &credentials {
+                    self.prove_quickly_from_now_on(credentials).await;
+                }
                 self.try_once(route, &call, credentials.as_ref()).await
             }
             .await;
