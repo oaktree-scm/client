@@ -94,9 +94,13 @@ impl ClientError {
             Self::Refused(_, failure) => failure.retry_after_ms.map(Duration::from_millis),
             _ => None,
         };
-        asked
-            .unwrap_or_else(|| Duration::from_millis(100 << attempt.min(10)))
-            .min(LONGEST_WAIT)
+        let longer = Duration::from_millis(100 << attempt.min(10));
+        match asked {
+            Some(asked) if attempt == 0 => asked,
+            Some(asked) => asked.max(longer),
+            None => longer,
+        }
+        .min(LONGEST_WAIT)
     }
 }
 
