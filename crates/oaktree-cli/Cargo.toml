@@ -14,8 +14,6 @@ workspace = true
 [dependencies]
 base64 = { workspace = true }
 clap = { workspace = true }
-hex = { workspace = true }
-oaktree-auth = { path = "../oaktree-auth" }
 oaktree-client = { path = "../oaktree-client" }
 oaktree-core = { path = "../oaktree-core" }
 oaktree-crypto = { path = "../oaktree-crypto" }
@@ -23,7 +21,6 @@ oaktree-derive = { path = "../oaktree-derive" }
 oaktree-merge = { path = "../oaktree-merge" }
 oaktree-mount = { path = "../oaktree-mount" }
 oaktree-api = { path = "../oaktree-api" }
-oaktree-protocol = { path = "../oaktree-protocol" }
 oaktree-storage = { path = "../oaktree-storage" }
 oaktree-workspace = { path = "../oaktree-workspace" }
 serde = { workspace = true }

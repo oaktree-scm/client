@@ -1,17 +1,18 @@
-mod dial;
 mod link;
+mod outside;
 pub mod remote;
 
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use link::Link;
+use oaktree_api::accounts::KeyProof;
+use oaktree_api::identity::random_id;
 use oaktree_api::operation::Spec;
+use oaktree_api::proof::{DpopProof, ProofKey, ProofKeyRequest};
 use oaktree_api::registry;
 use oaktree_api::runners::RUNNER_SIGN_IN;
-use oaktree_auth::{
-    CapabilityToken, DpopProof, IssuedToken, KeyProof, ProofKey, ProofKeyRequest, random_id,
-};
+use oaktree_api::tokens::{IssuedToken, TokenClaims};
 use oaktree_crypto::{HybridKemKeypair, HybridKeypair, ObjectId, SealedEnvelope, TrustedRoots};
 use oaktree_protocol::{
     DRY_RUN, ErrorBody, Failure, FetchRequest, IDEMPOTENCY_KEY, PACK_TYPE, PROOF, PackReader,
@@ -26,8 +27,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
-pub use dial::{first_to_answer, outside_addresses};
 pub use link::{Payload, Reply};
+pub use outside::outside_addresses;
 
 const MOST_TRIES: u32 = 5;
 const KEPT_AT_ONCE: usize = 8 << 20;
@@ -49,8 +50,6 @@ pub enum ClientError {
     Unexpected(String),
     #[error("{0}")]
     BadInput(String),
-    #[error(transparent)]
-    Auth(#[from] oaktree_auth::AuthError),
     #[error(transparent)]
     Crypto(#[from] oaktree_crypto::CryptoError),
     #[error(transparent)]
@@ -342,8 +341,8 @@ impl Client {
 
     fn is_ours(&self, issued: &IssuedToken) -> bool {
         let ours = self.identity.key().map(|key| key.public_key().key_id);
-        CapabilityToken::decode_unverified(&issued.token)
-            .is_ok_and(|token| token.claims.bound_key_id == ours)
+        TokenClaims::read(&issued.token)
+            .is_ok_and(|claims| claims.bound_key_id == ours)
     }
 
     pub fn resume_session(&self, session: Option<HeldSession>) {

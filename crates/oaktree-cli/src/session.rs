@@ -2,9 +2,9 @@ use crate::args::Global;
 use crate::error::{At, CliError, Done, usage};
 use crate::home::{Account, Home, ServerHome, read_key};
 use crate::output::Report;
-use oaktree_auth::CapabilityToken;
-use oaktree_client::remote::Remote;
+use oaktree_api::tokens::TokenClaims;
 use oaktree_client::{Client, ClientError, HeldSession, Identity, SOCKET, Transport, now_ns};
+use oaktree_client::remote::Remote;
 use oaktree_core::RepoPath;
 use oaktree_crypto::{HybridKeypair, ObjectId, TrustedRoots};
 use oaktree_merge::Signer;
@@ -132,14 +132,14 @@ impl Session {
                 None => None,
             };
             return Ok(Some(Who {
-                name: CapabilityToken::decode_unverified(&token)?.claims.actor,
+                name: TokenClaims::read(&token)?.actor,
                 key,
                 token: Some(token),
             }));
         }
         if let Some((token, key)) = self.home.agent(server)? {
             return Ok(Some(Who {
-                name: CapabilityToken::decode_unverified(&token)?.claims.actor,
+                name: TokenClaims::read(&token)?.actor,
                 key: Some(key),
                 token: Some(token),
             }));

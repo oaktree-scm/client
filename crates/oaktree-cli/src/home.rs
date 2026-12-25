@@ -1,12 +1,12 @@
 use crate::error::{At, CliError, Done};
-use oaktree_auth::CapabilityToken;
+use oaktree_api::tokens::TokenClaims;
 use oaktree_client::{HeldSession, SOCKET};
 use oaktree_core::Contribution;
 use oaktree_crypto::{HybridKeypair, TrustedRoots};
 use oaktree_storage::{make_private_dir, write_private_file};
 use oaktree_workspace::Helper;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
@@ -220,7 +220,7 @@ impl ServerHome {
 pub fn helper(dir: &Path) -> Done<Helper> {
     let path = dir.join(TOKEN);
     let missing = || CliError::Failed(format!("{} is missing", dir.join(KEY).display()));
-    let claims = CapabilityToken::decode_unverified(fs::read_to_string(&path).at(&path)?.trim())?.claims;
+    let claims = TokenClaims::read(fs::read_to_string(&path).at(&path)?.trim())?;
     let not_an_agent = || CliError::Failed(format!("{} is not an agent's token", path.display()));
     let agent = claims.agent.ok_or_else(not_an_agent)?;
     Ok(Helper {

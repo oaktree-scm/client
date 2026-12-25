@@ -16,9 +16,9 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-oaktree-auth = { path = "../oaktree-auth" }
 oaktree-core = { path = "../oaktree-core" }
 oaktree-crypto = { path = "../oaktree-crypto" }
+oaktree-dial = { path = "../oaktree-dial" }
 oaktree-derive = { path = "../oaktree-derive" }
 oaktree-api = { path = "../oaktree-api" }
 oaktree-protocol = { path = "../oaktree-protocol" }

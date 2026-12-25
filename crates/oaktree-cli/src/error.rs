@@ -1,7 +1,7 @@
 use crate::output::Exit;
 use oaktree_api::{ApiError, ErrorKind};
 use oaktree_api::orgs::Role;
-use oaktree_auth::{AuthError, Permissions};
+use oaktree_api::permissions::Permissions;
 use oaktree_client::ClientError;
 use oaktree_core::CoreError;
 use oaktree_crypto::CryptoError;
@@ -16,8 +16,6 @@ pub enum CliError {
     Workspace(#[from] WorkspaceError),
     #[error(transparent)]
     Client(#[from] ClientError),
-    #[error(transparent)]
-    Auth(#[from] AuthError),
     #[error(transparent)]
     Core(#[from] CoreError),
     #[error(transparent)]
@@ -152,7 +150,7 @@ impl CliError {
             Self::File(_, error) if error.kind() == std::io::ErrorKind::NotFound => {
                 ("not_found", Exit::NotFound)
             }
-            Self::Auth(_) | Self::Crypto(_) | Self::Failed(_) | Self::File(..) => {
+            Self::Crypto(_) | Self::Failed(_) | Self::File(..) => {
                 ("failed", Exit::Failed)
             }
         }
