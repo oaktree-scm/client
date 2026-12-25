@@ -22,7 +22,7 @@ oaktree-crypto = { path = "../oaktree-crypto" }
 oaktree-derive = { path = "../oaktree-derive" }
 oaktree-merge = { path = "../oaktree-merge" }
 oaktree-mount = { path = "../oaktree-mount" }
-oaktree-platform = { path = "../oaktree-platform" }
+oaktree-api = { path = "../oaktree-api" }
 oaktree-protocol = { path = "../oaktree-protocol" }
 oaktree-storage = { path = "../oaktree-storage" }
 oaktree-workspace = { path = "../oaktree-workspace" }

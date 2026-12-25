@@ -1,10 +1,10 @@
 use crate::output::Exit;
+use oaktree_api::{ApiError, ErrorKind};
+use oaktree_api::orgs::Role;
 use oaktree_auth::{AuthError, Permissions};
 use oaktree_client::ClientError;
 use oaktree_core::CoreError;
 use oaktree_crypto::CryptoError;
-use oaktree_platform::orgs::Role;
-use oaktree_platform::{ErrorKind, PlatformError};
 use oaktree_storage::StorageError;
 use oaktree_workspace::WorkspaceError;
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ pub enum CliError {
     #[error(transparent)]
     Crypto(#[from] CryptoError),
     #[error(transparent)]
-    Platform(#[from] PlatformError),
+    Api(#[from] ApiError),
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error("could not read JSON: {0}")]
@@ -92,7 +92,8 @@ fn of_client(error: &ClientError) -> (&'static str, Exit) {
         ClientError::Unreachable(_) => ("unreachable", Exit::Unreachable),
         ClientError::Refused(status, _) => of_status(status.as_u16()),
         ClientError::BadInput(_) => ("invalid", Exit::Usage),
-        ClientError::Platform(inner) => of_kind(inner.kind()),
+        ClientError::Api(inner) => of_kind(inner.kind()),
+        ClientError::Storage(inner) => of_storage(inner),
         _ => ("internal", Exit::Failed),
     }
 }
@@ -143,7 +144,7 @@ impl CliError {
             Self::Workspace(inner) => of_workspace(inner),
             Self::Client(inner) => of_client(inner),
             Self::Storage(inner) => of_storage(inner),
-            Self::Platform(inner) => of_kind(inner.kind()),
+            Self::Api(inner) => of_kind(inner.kind()),
             Self::Advised(inner, _) => inner.class(),
             Self::Usage(_) | Self::Core(_) | Self::Json(_) => ("invalid", Exit::Usage),
             Self::NotSignedIn(_) => ("unauthenticated", Exit::Denied),

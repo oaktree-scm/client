@@ -4,7 +4,7 @@ use crate::output::{EXIT_CODES, Report};
 use crate::server_ops::{command_of, dashed, find as find_on_server, nouns};
 use crate::session::Session;
 use clap::{Arg, ArgAction, CommandFactory};
-use oaktree_platform::registry;
+use oaktree_api::registry;
 use oaktree_storage::write_file_atomic;
 use oaktree_workspace::Workspace;
 use serde_json::{Map, Value, json};

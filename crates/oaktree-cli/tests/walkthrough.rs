@@ -3,9 +3,9 @@ mod folders;
 
 use oaktree_client::{Call, now_ns};
 use oaktree_server::config::Config;
+use oaktree_testing::{Any, Server};
 use oaktree_testing::provider::{CLIENT_ID, CLIENT_SECRET, Provider};
 use oaktree_testing::scrape::read_plain;
-use oaktree_testing::{Any, Server};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -893,7 +893,7 @@ fn the_guide_topics_use_commands_that_exist() -> Any<()> {
     assert!(checked >= 15, "only {checked} commands were checked");
     let example = include_str!("../guide/pipelines.md");
     let example = example.split("```toml\n").nth(1).and_then(|rest| rest.split("```").next());
-    let example = oaktree_platform::pipeline_spec::ProjectFile::parse(example.ok_or("no example")?)?;
+    let example = oaktree_api::pipeline_spec::ProjectFile::parse(example.ok_or("no example")?)?;
     assert_eq!(example.pipelines["check"].jobs.len(), 2);
     Ok(())
 }

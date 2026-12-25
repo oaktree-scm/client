@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use oaktree_platform::egress::EgressRules;
+use oaktree_api::egress::EgressRules;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Duration;

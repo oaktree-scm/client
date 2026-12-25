@@ -1,16 +1,16 @@
+use crate::WorkspaceError;
 use crate::integrate::{Act, IntegrationReport, IntegrationResult, Replay};
 use crate::state::{
     Checkpoint, HydrationMode, RefEdit, RemoteAddress, WorkspaceConfig, WorkspaceState, branch_ref,
 };
 use crate::workspace::{OperationDraft, Workspace};
-use crate::WorkspaceError;
+use oaktree_api::history::History;
+use oaktree_api::landing::LandReport;
 use oaktree_client::ClientError;
 use oaktree_client::remote::Remote;
 use oaktree_core::{Changeset, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_merge::{LandedChangeset, Signer};
-use oaktree_platform::history::History;
-use oaktree_platform::landing::LandReport;
 use oaktree_storage::StorageError;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -372,7 +372,7 @@ impl Workspace {
         Ok(remote.upload(wanted.iter().map(|id| {
             self.cas()
                 .get_raw_wire_frame(id)
-                .map_err(|error| ClientError::Platform(error.into()))
+                .map_err(ClientError::Storage)
         }))?)
     }
 

@@ -1,9 +1,8 @@
 use crate::{Client, ClientError, Options};
+use oaktree_api::history::History;
 use oaktree_core::RepoPath;
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{DirEntry, DirectoryNode};
-use oaktree_platform::PlatformError;
-use oaktree_platform::history::History;
 use oaktree_protocol::{FetchRequest, LARGEST_FETCH, WantedObject};
 use oaktree_storage::{ObjectKind, ObjectSource, Past, RawCasWireFrame, SegmentCas, StorageError};
 use serde::de::DeserializeOwned;
@@ -39,7 +38,7 @@ pub struct Remote {
 impl From<ClientError> for StorageError {
     fn from(error: ClientError) -> Self {
         match error {
-            ClientError::Platform(PlatformError::Storage(inner)) => inner,
+            ClientError::Storage(inner) => inner,
             other => Self::Unavailable(other.to_string()),
         }
     }
@@ -268,7 +267,7 @@ impl ObjectSource for Remote {
                 &self.repo,
                 &request,
                 |frames| {
-                    keep(&frames).map_err(PlatformError::from)?;
+                    keep(&frames)?;
                     kept.extend(frames.iter().map(|frame| (frame.id, frame.kind)));
                     Ok(())
                 },

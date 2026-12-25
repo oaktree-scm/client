@@ -5,29 +5,29 @@ pub mod remote;
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode, header};
-pub use dial::{first_to_answer, outside_addresses};
-pub use link::{Payload, Reply};
 use link::Link;
+use oaktree_api::operation::Spec;
+use oaktree_api::registry;
+use oaktree_api::runners::RUNNER_SIGN_IN;
 use oaktree_auth::{
     CapabilityToken, DpopProof, IssuedToken, KeyProof, ProofKey, ProofKeyRequest, random_id,
 };
 use oaktree_crypto::{HybridKemKeypair, HybridKeypair, ObjectId, SealedEnvelope, TrustedRoots};
-use oaktree_platform::operation::Spec;
-use oaktree_platform::registry;
-use oaktree_platform::runners::RUNNER_SIGN_IN;
 use oaktree_protocol::{
-    DRY_RUN, ErrorBody, Failure, FetchRequest, IDEMPOTENCY_KEY, PACK_TYPE, PROOF,
-    PackReader, begin_pack, end_pack, write_frame,
+    DRY_RUN, ErrorBody, Failure, FetchRequest, IDEMPOTENCY_KEY, PACK_TYPE, PROOF, PackReader,
+    begin_pack, end_pack, write_frame,
 };
 use oaktree_storage::RawCasWireFrame;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
+pub use dial::{first_to_answer, outside_addresses};
+pub use link::{Payload, Reply};
 
 const MOST_TRIES: u32 = 5;
 const KEPT_AT_ONCE: usize = 8 << 20;
@@ -54,7 +54,9 @@ pub enum ClientError {
     #[error(transparent)]
     Crypto(#[from] oaktree_crypto::CryptoError),
     #[error(transparent)]
-    Platform(#[from] oaktree_platform::PlatformError),
+    Api(#[from] oaktree_api::ApiError),
+    #[error(transparent)]
+    Storage(#[from] oaktree_storage::StorageError),
     #[error(transparent)]
     Protocol(#[from] oaktree_protocol::ProtocolError),
     #[error("could not read JSON: {0}")]

@@ -1,21 +1,21 @@
-use super::integrated;
 use crate::args::{BisectDo, Side};
 use crate::error::{CliError, Done, usage};
 use crate::output::{Exit, Report, tell};
 use crate::session::{Desk, Session};
 use crate::text;
 use base64::Engine;
+use oaktree_api::browse::LogEntry;
+use oaktree_api::operation::Page;
 use oaktree_client::now_ns;
 use oaktree_core::RepoPath;
 use oaktree_crypto::ObjectId;
 use oaktree_derive::BlameArtifact;
 use oaktree_merge::BisectStep;
-use oaktree_platform::browse::LogEntry;
-use oaktree_platform::operation::Page;
 use oaktree_workspace::{BisectMark, ChangesetSummary, Resolution, WorkspaceError};
 use serde_json::json;
 use std::fmt::Write;
 use std::process::{Command, Stdio};
+use super::integrated;
 
 const LOG_PAGE: usize = 1000;
 const CANT_TEST: i32 = 125;

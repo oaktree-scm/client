@@ -1,10 +1,10 @@
+use oaktree_api::browse::{FileDiff, FileStatus};
+use oaktree_api::landing::LandReport;
 use oaktree_client::{now_ns, time_text};
 use oaktree_core::{DiffLineKind, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::BlameArtifact;
 use oaktree_merge::PathConflict;
-use oaktree_platform::browse::{FileDiff, FileStatus};
-use oaktree_platform::landing::LandReport;
 use oaktree_workspace::{
     ChangesetSummary, IntegrationReport, IntegrationResult, WorkspaceDiffFile, WorkspaceStatus,
 };

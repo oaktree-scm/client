@@ -20,7 +20,7 @@ oaktree-auth = { path = "../oaktree-auth" }
 oaktree-core = { path = "../oaktree-core" }
 oaktree-crypto = { path = "../oaktree-crypto" }
 oaktree-derive = { path = "../oaktree-derive" }
-oaktree-platform = { path = "../oaktree-platform" }
+oaktree-api = { path = "../oaktree-api" }
 oaktree-protocol = { path = "../oaktree-protocol" }
 oaktree-storage = { path = "../oaktree-storage" }
 quinn = { workspace = true }

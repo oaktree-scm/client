@@ -5,13 +5,14 @@ use crate::output::{Exit, Report};
 use crate::session::Session;
 use crate::text;
 use clap::CommandFactory;
+use oaktree_api::landing::LandReport;
+use oaktree_api::operation::add_text_argument;
+use oaktree_api::registry;
+use oaktree_api::registry::Described;
+use oaktree_api::repos::Repo;
+use oaktree_api::reviews::{ReviewDetail, VERDICT_DOMAIN, VerdictKind, verdict_signing_bytes};
 use oaktree_client::{Client, Options};
 use oaktree_crypto::ObjectId;
-use oaktree_platform::landing::LandReport;
-use oaktree_platform::operation::{Entry, add_text_argument};
-use oaktree_platform::registry;
-use oaktree_platform::repos::Repo;
-use oaktree_platform::reviews::{ReviewDetail, VERDICT_DOMAIN, VerdictKind, verdict_signing_bytes};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -44,7 +45,7 @@ pub fn dashed(name: &str) -> String {
     name.replace('_', "-")
 }
 
-pub fn command_of(entry: &Entry) -> String {
+pub fn command_of(entry: &Described) -> String {
     dashed(entry.spec.name).replacen('.', " ", 1)
 }
 
@@ -52,7 +53,7 @@ pub fn nouns() -> BTreeSet<&'static str> {
     registry::entries().iter().filter_map(|entry| Some(entry.spec.name.split_once('.')?.0)).collect()
 }
 
-pub fn find(noun: &str, verb: &str) -> Option<&'static Entry> {
+pub fn find(noun: &str, verb: &str) -> Option<&'static Described> {
     registry::find(&format!("{noun}.{verb}").replace('-', "_"))
 }
 
@@ -158,7 +159,7 @@ fn slots(schema: &Value) -> Vec<Slot<'_>> {
     slots
 }
 
-fn positionals<'a>(entry: &Entry, schema: &'a Value) -> Vec<&'a str> {
+fn positionals<'a>(entry: &Described, schema: &'a Value) -> Vec<&'a str> {
     let in_path: Vec<&str> = entry.spec.path_parameters().collect();
     let is_place = |name: &&str| matches!(*name, "org" | "repo");
     let needed = required(schema);
@@ -216,7 +217,7 @@ fn type_name(schema: &Value, field: &Value) -> String {
     }
 }
 
-pub fn help(entry: &Entry) -> String {
+pub fn help(entry: &Described) -> String {
     let schema = entry.input_schema();
     let order = positionals(entry, &schema);
     let mut out = format!("{}\n\nUsage: oak {}", entry.spec.summary, command_of(entry));
@@ -302,7 +303,7 @@ fn put(schema: &Value, input: &mut Map<String, Value>, slot: &Slot<'_>, text: &s
     }
 }
 
-pub fn parse(entry: &Entry, words: &[String]) -> Done<Parsed> {
+pub fn parse(entry: &Described, words: &[String]) -> Done<Parsed> {
     let schema = entry.input_schema();
     let has = |name: &str| fields(&schema).any(|(field, _)| field == name);
     let in_repo = has("repo") && entry.spec.path_parameters().any(|name| name == "repo");
@@ -383,7 +384,7 @@ pub fn parse(entry: &Entry, words: &[String]) -> Done<Parsed> {
     Ok(parsed)
 }
 
-fn add_place(session: &Session, entry: &Entry, input: &mut Map<String, Value>) -> Done<()> {
+fn add_place(session: &Session, entry: &Described, input: &mut Map<String, Value>) -> Done<()> {
     let wanted: Vec<&str> = entry
         .spec
         .path_parameters()
@@ -475,7 +476,7 @@ fn shown(name: &str, answer: &Value) -> Done<String> {
     Ok(text::value(answer))
 }
 
-pub fn call(session: &Session, entry: &Entry, mut input: Map<String, Value>) -> Done<Report> {
+pub fn call(session: &Session, entry: &Described, mut input: Map<String, Value>) -> Done<Report> {
     add_place(session, entry, &mut input)?;
     let schema = entry.input_schema();
     let missing: Vec<String> = required(&schema)
@@ -648,7 +649,7 @@ mod tests {
     use super::{RESERVED, closest, dashed, fields, find, help, meant, nouns, parse, required};
     use crate::args::Cli;
     use clap::CommandFactory;
-    use oaktree_platform::registry;
+    use oaktree_api::registry;
     use serde_json::json;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;

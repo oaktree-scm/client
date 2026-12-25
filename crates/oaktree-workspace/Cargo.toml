@@ -14,7 +14,7 @@ oaktree-crypto = { path = "../oaktree-crypto" }
 oaktree-derive = { path = "../oaktree-derive" }
 oaktree-merge = { path = "../oaktree-merge" }
 oaktree-mount = { path = "../oaktree-mount" }
-oaktree-platform = { path = "../oaktree-platform" }
+oaktree-api = { path = "../oaktree-api" }
 oaktree-storage = { path = "../oaktree-storage" }
 rayon = { workspace = true }
 serde = { workspace = true }
