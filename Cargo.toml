@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 
@@ -24,16 +24,16 @@ todo = "deny"
 unimplemented = "deny"
 
 [workspace.dependencies]
-oaktree-api = { git = "https://github.com/oaktree-scm/api", tag = "v0.1.0" }
-oaktree-core = { git = "https://github.com/oaktree-scm/core", tag = "v0.1.0" }
-oaktree-crypto = { git = "https://github.com/oaktree-scm/core", tag = "v0.1.0" }
-oaktree-derive = { git = "https://github.com/oaktree-scm/engine", tag = "v0.1.0" }
-oaktree-dial = { git = "https://github.com/oaktree-scm/core", tag = "v0.1.0" }
-oaktree-guard = { git = "https://github.com/oaktree-scm/guard", tag = "v0.1.0" }
-oaktree-merge = { git = "https://github.com/oaktree-scm/engine", tag = "v0.1.0" }
-oaktree-mount = { git = "https://github.com/oaktree-scm/engine", tag = "v0.1.0" }
-oaktree-protocol = { git = "https://github.com/oaktree-scm/api", tag = "v0.1.0" }
-oaktree-storage = { git = "https://github.com/oaktree-scm/storage", tag = "v0.1.0" }
+oaktree-api = { git = "https://github.com/oaktree-scm/api", tag = "v0.1.1" }
+oaktree-core = { git = "https://github.com/oaktree-scm/core", tag = "v0.1.1" }
+oaktree-crypto = { git = "https://github.com/oaktree-scm/core", tag = "v0.1.1" }
+oaktree-derive = { git = "https://github.com/oaktree-scm/engine", tag = "v0.1.1" }
+oaktree-dial = { git = "https://github.com/oaktree-scm/core", tag = "v0.1.1" }
+oaktree-guard = { git = "https://github.com/oaktree-scm/guard", tag = "v0.1.1" }
+oaktree-merge = { git = "https://github.com/oaktree-scm/engine", tag = "v0.1.1" }
+oaktree-mount = { git = "https://github.com/oaktree-scm/engine", tag = "v0.1.1" }
+oaktree-protocol = { git = "https://github.com/oaktree-scm/api", tag = "v0.1.1" }
+oaktree-storage = { git = "https://github.com/oaktree-scm/storage", tag = "v0.1.1" }
 base64 = "0.23.1"
 bytes = "1.12.2"
 ciborium = "0.2.2"
