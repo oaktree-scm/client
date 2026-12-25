@@ -816,6 +816,59 @@ fn an_interrupted_command_finishes_from_any_point() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn work_that_is_already_there_is_not_joined_twice() -> TestResult {
+    let (_dir, mut ws) = new_workspace()?;
+    forked(&mut ws)?;
+    let base = ws.require_head()?;
+    let same = |ws: &mut Workspace| -> TestResult {
+        let (before, log) = (on_disk(ws.root())?, ws.operations()?.operations.len());
+        for report in [ws.merge("main", None, NOW)?, ws.rebase("main", NOW)?] {
+            assert_eq!(report.result, IntegrationResult::AlreadyUpToDate);
+        }
+        assert_eq!((on_disk(ws.root())?, ws.operations()?.operations.len()), (before, log));
+        Ok(())
+    };
+    same(&mut ws)?;
+    let report = ws.rebase("feature", NOW)?;
+    assert_eq!(report.result, IntegrationResult::FastForwarded);
+    let ahead = on_disk(ws.root())?;
+    assert_eq!(read(&ws, "feature-file")?, "f\n");
+    same(&mut ws)?;
+    ws.undo(2)?;
+    assert_eq!(ws.require_head()?, base);
+    let report = ws.merge("feature", None, NOW)?;
+    assert_eq!(report.result, IntegrationResult::FastForwarded);
+    assert_eq!(on_disk(ws.root())?, ahead);
+    ws.switch("feature", false, 3, false)?;
+    same(&mut ws)
+}
+
+#[test]
+fn thousands_of_files_change_together() -> TestResult {
+    const FILES: usize = 2_500;
+    let (_dir, mut ws) = new_workspace()?;
+    write(&ws, "kept", "kept\n")?;
+    commit(&mut ws, "base")?;
+    let small = on_disk(ws.root())?;
+    ws.switch("wide", true, 1, false)?;
+    for n in 0..FILES {
+        write(&ws, &format!("d{}/f{n}", n % 7), &format!("{n}\n"))?;
+    }
+    commit(&mut ws, "wide")?;
+    let wide = on_disk(ws.root())?;
+    assert!(wide.len() > FILES);
+    for _ in 0..2 {
+        ws.switch("main", false, 1, false)?;
+        assert_eq!(on_disk(ws.root())?, small);
+        assert!(ws.status()?.is_clean());
+        ws.switch("wide", false, 1, false)?;
+        assert_eq!(on_disk(ws.root())?, wide);
+        assert!(ws.status()?.is_clean());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 enum Step {
     Write(String, u8),
