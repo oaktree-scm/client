@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 const MOST_TRIES: u32 = 5;
+const KEPT_AT_ONCE: usize = 8 << 20;
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 const LARGEST_ANSWER: usize = 64 << 20;
 const RENEW_BEFORE_NS: i64 = 60_000_000_000;
@@ -520,12 +521,30 @@ impl Client {
         let call = Call::post(path, "application/json", body);
         let mut answer = self.send_along(route, call, tries).await?;
         let mut reader = PackReader::default();
-        while let Some(part) = answer.next().await? {
-            let frames = reader.push(&part)?;
-            if !frames.is_empty() {
-                keep(frames)?;
+        let mut waiting = Vec::new();
+        let mut size = 0;
+        let ended = loop {
+            let frames = match answer.next().await {
+                Ok(Some(part)) => reader.push(&part),
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
+            };
+            match frames {
+                Ok(frames) => {
+                    size += frames.iter().map(|frame| frame.payload.len()).sum::<usize>();
+                    waiting.extend(frames);
+                }
+                Err(error) => break Err(error.into()),
             }
+            if size >= KEPT_AT_ONCE {
+                keep(std::mem::take(&mut waiting))?;
+                size = 0;
+            }
+        };
+        if !waiting.is_empty() {
+            keep(waiting)?;
         }
+        ended?;
         Ok(reader.finish()?)
     }
 }
