@@ -8,7 +8,9 @@ use http::{HeaderMap, Method, Request, StatusCode, header};
 pub use dial::{first_to_answer, outside_addresses};
 pub use link::{Payload, Reply};
 use link::Link;
-use oaktree_auth::{DpopProof, IssuedToken, KeyProof, ProofKey, ProofKeyRequest, random_id};
+use oaktree_auth::{
+    CapabilityToken, DpopProof, IssuedToken, KeyProof, ProofKey, ProofKeyRequest, random_id,
+};
 use oaktree_crypto::{HybridKemKeypair, HybridKeypair, ObjectId, SealedEnvelope, TrustedRoots};
 use oaktree_platform::operation::Spec;
 use oaktree_platform::registry;
@@ -202,6 +204,7 @@ struct Proving {
     token: String,
     signed: u32,
     asked: bool,
+    refused: bool,
     key: Option<ProofKey>,
 }
 
@@ -214,6 +217,14 @@ impl Proving {
             };
         }
         self
+    }
+
+    fn sign_from_now_on(&mut self) -> bool {
+        if self.key.take().is_some() {
+            self.refused = true;
+            self.asked = true;
+        }
+        self.refused
     }
 }
 
@@ -327,7 +338,14 @@ impl Client {
         Some(HeldSession { issued, proof_key })
     }
 
+    fn is_ours(&self, issued: &IssuedToken) -> bool {
+        let ours = self.identity.key().map(|key| key.public_key().key_id);
+        CapabilityToken::decode_unverified(&issued.token)
+            .is_ok_and(|token| token.claims.bound_key_id == ours)
+    }
+
     pub fn resume_session(&self, session: Option<HeldSession>) {
+        let session = session.filter(|held| self.is_ours(&held.issued));
         let (issued, key) = match session {
             Some(held) => (Some(held.issued), held.proof_key),
             None => (None, None),
@@ -488,7 +506,7 @@ impl Client {
                 Err(ClientError::Refused(StatusCode::UNAUTHORIZED, _))
                     if !renewed
                         && call.signed_in
-                        && self.identity.signs_in() =>
+                        && (self.identity.signs_in() || self.proving().sign_from_now_on()) =>
                 {
                     renewed = true;
                 }
