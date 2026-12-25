@@ -35,7 +35,9 @@ fn release(root: &Path, how: &str) -> Done<()> {
 }
 
 fn is_dead(root: &Path) -> bool {
-    fs::metadata(root).is_err_and(|error| error.kind() == ErrorKind::NotConnected)
+    fs::metadata(root).is_err_and(|error| {
+        matches!(error.kind(), ErrorKind::NotConnected | ErrorKind::ConnectionAborted)
+    })
 }
 
 fn folder(session: &Session, given: Option<PathBuf>) -> Done<PathBuf> {
@@ -61,6 +63,18 @@ fn files_of(root: &Path) -> Done<VirtualFiles> {
             "{} is an ordinary checkout; 'oak clone --virtual' makes one that loads files on demand",
             root.display()
         )),
+    }
+}
+
+fn checkout(session: &Session, given: Option<PathBuf>) -> Done<(PathBuf, VirtualFiles)> {
+    let find = || {
+        let root = folder(session, given.clone())?;
+        let files = files_of(&root)?;
+        Ok((root, files))
+    };
+    match (find(), &given) {
+        (Err(_), Some(place)) if is_dead(&session.dir()?.join(place)) => find(),
+        (found, _) => found,
     }
 }
 
@@ -154,8 +168,7 @@ pub fn prepare(session: &Session, root: &Path, address: &RemoteAddress, author: 
 
 pub fn mount(session: &Session, dir: Option<PathBuf>, foreground: bool) -> Done<Report> {
     session.for_real("mount")?;
-    let root = folder(session, dir)?;
-    let files = files_of(&root)?;
+    let (root, files) = checkout(session, dir)?;
     let result = json!({ "root": root });
     if foreground {
         serve(session, &root, &files)?;
@@ -170,8 +183,7 @@ pub fn mount(session: &Session, dir: Option<PathBuf>, foreground: bool) -> Done<
 
 pub fn unmount(session: &Session, dir: Option<PathBuf>) -> Done<Report> {
     session.for_real("unmount")?;
-    let root = folder(session, dir)?;
-    let files = files_of(&root)?;
+    let (root, files) = checkout(session, dir)?;
     if files.look().is_ok() {
         release(&root, "-u")?;
     }
