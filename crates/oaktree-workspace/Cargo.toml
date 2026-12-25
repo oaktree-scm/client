@@ -9,13 +9,13 @@ workspace = true
 
 [dependencies]
 oaktree-client = { path = "../oaktree-client" }
-oaktree-core = { path = "../oaktree-core" }
-oaktree-crypto = { path = "../oaktree-crypto" }
-oaktree-derive = { path = "../oaktree-derive" }
-oaktree-merge = { path = "../oaktree-merge" }
-oaktree-mount = { path = "../oaktree-mount" }
-oaktree-api = { path = "../oaktree-api" }
-oaktree-storage = { path = "../oaktree-storage" }
+oaktree-core = { workspace = true }
+oaktree-crypto = { workspace = true }
+oaktree-derive = { workspace = true }
+oaktree-merge = { workspace = true }
+oaktree-mount = { workspace = true }
+oaktree-api = { workspace = true }
+oaktree-storage = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
