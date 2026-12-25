@@ -258,6 +258,89 @@ fn a_conflicted_merge_can_be_resolved_or_aborted() -> TestResult {
     Ok(())
 }
 
+type Shape = &'static [(&'static str, &'static str)];
+
+fn settle_a_name([base, mine, theirs]: [Shape; 3], resolution: Resolution) -> TestResult<bool> {
+    let shape = |ws: &Workspace, files: &[(&str, &str)]| -> TestResult {
+        let old = ws.root().join("f");
+        if old.is_dir() {
+            fs::remove_dir_all(&old)?;
+        } else if old.exists() {
+            fs::remove_file(&old)?;
+        }
+        files.iter().try_for_each(|(name, text)| write(ws, name, text))
+    };
+    let told = format!("{base:?}, mine {mine:?}, theirs {theirs:?}, chose {resolution:?}");
+    let (_dir, mut ws) = new_workspace()?;
+    write(&ws, "other", "o\n")?;
+    shape(&ws, base)?;
+    commit(&mut ws, "base")?;
+    ws.switch("feature", true, 1, false)?;
+    shape(&ws, theirs)?;
+    write(&ws, "of-theirs", "t\n")?;
+    commit(&mut ws, "theirs")?;
+    ws.switch("main", false, 1, false)?;
+    shape(&ws, mine)?;
+    write(&ws, "of-mine", "m\n")?;
+    commit(&mut ws, "mine")?;
+    let before = on_disk(ws.root())?;
+    let report = ws.merge("feature", None, NOW).map_err(|e| format!("{told}: {e}"))?;
+    if report.result != IntegrationResult::Conflicted {
+        return Ok(false);
+    }
+    ws.abort_operation(1, false).map_err(|e| format!("{told}: {e}"))?;
+    assert_eq!(on_disk(ws.root())?, before, "{told}");
+    ws.merge("feature", None, NOW)?;
+    let asked = ws.status()?.unresolved;
+    for path in &asked {
+        ws.resolve(path, resolution, 1, false).map_err(|e| format!("{told}: {e}"))?;
+    }
+    ws.continue_operation(None, NOW).map_err(|e| format!("{told}: {e}"))?;
+    let chosen = if resolution == Resolution::Mine { mine } else { theirs };
+    let now = on_disk(ws.root())?;
+    for name in ["f", "f/x", "f/y", "f/x/deep"] {
+        let covered = asked.iter().any(|a| path(name).is_ok_and(|p| p.matches_prefix(a)));
+        let wanted = chosen.iter().find(|(n, _)| *n == name).map(|(_, t)| t.as_bytes().to_vec());
+        assert!(!covered || now.get(name) == wanted.as_ref(), "{told}: {name} is {:?}", now.get(name));
+    }
+    assert_eq!(now["other"], b"o\n");
+    assert_eq!(now["of-theirs"], b"t\n");
+    assert!(ws.status()?.is_clean());
+    Ok(true)
+}
+
+#[test]
+fn a_file_and_a_folder_of_the_same_name_can_be_settled_either_way() -> TestResult {
+    const PARTS: usize = 8;
+    let shapes: [Shape; 6] = [
+        &[],
+        &[("f", "1\n")],
+        &[("f", "2\n")],
+        &[("f/x", "1\n")],
+        &[("f/x", "2\n"), ("f/y", "y\n")],
+        &[("f/x/deep", "d\n")],
+    ];
+    let work = |part: usize| -> TestResult<usize> {
+        let mut settled = 0;
+        for mix in (part..shapes.len().pow(3)).step_by(PARTS) {
+            let mix = [0, 1, 2].map(|n| shapes[mix / shapes.len().pow(n) % shapes.len()]);
+            for resolution in [Resolution::Mine, Resolution::Theirs] {
+                settled += usize::from(settle_a_name(mix, resolution)?);
+            }
+        }
+        Ok(settled)
+    };
+    let work = &work;
+    let settled = std::thread::scope(|scope| {
+        let parts: Vec<_> = (0..PARTS)
+            .map(|part| scope.spawn(move || work(part).map_err(|e| e.to_string())))
+            .collect();
+        parts.into_iter().map(|part| part.join().map_err(|_| "a part failed")?).sum::<Result<usize, String>>()
+    })?;
+    assert!(settled > 100, "{settled}");
+    Ok(())
+}
+
 #[test]
 fn a_rebase_stops_and_resumes_at_every_conflict() -> TestResult {
     let (_dir, mut ws) = new_workspace()?;
@@ -337,7 +420,140 @@ fn stash_restore_revert_and_undo_give_everything_back() -> TestResult {
 }
 
 #[test]
+fn a_stash_that_clashes_is_kept_until_it_is_settled() -> TestResult {
+    let (_dir, mut ws) = new_workspace()?;
+    write(&ws, "a", "1\n")?;
+    commit(&mut ws, "one")?;
+    write(&ws, "a", "stashed\n")?;
+    write(&ws, "new", "n\n")?;
+    ws.stash("later", 1, false)?;
+    write(&ws, "a", "3\n")?;
+    let tip = commit(&mut ws, "three")?;
+    let before = on_disk(ws.root())?;
+
+    let report = ws.unstash(None, NOW)?;
+    assert_eq!(report.result, IntegrationResult::Conflicted);
+    assert_eq!(read(&ws, "new")?, "n\n");
+    assert_eq!(ws.list_stashes()?.len(), 1, "a clash must not use the stash up");
+    ws.abort_operation(1, false)?;
+    assert_eq!(on_disk(ws.root())?, before);
+    assert_eq!(ws.list_stashes()?.len(), 1);
+
+    ws.unstash(None, NOW)?;
+    assert!(matches!(
+        ws.continue_operation(None, NOW),
+        Err(WorkspaceError::Unresolved(_))
+    ));
+    ws.resolve(&path("a")?, Resolution::Theirs, 1, false)?;
+    let rehearsal = Act { dry_run: true, ..NOW };
+    ws.continue_operation(None, rehearsal)?;
+    assert_eq!(ws.list_stashes()?.len(), 1);
+    ws.continue_operation(None, NOW)?;
+    assert_eq!(ws.require_head()?.to_hex(), tip, "stashed work comes back uncommitted");
+    assert_eq!(read(&ws, "a")?, "stashed\n");
+    assert_eq!(read(&ws, "new")?, "n\n");
+    assert_eq!(ws.status()?.changed_paths().len(), 2);
+    assert!(ws.list_stashes()?.is_empty());
+    assert!(matches!(
+        ws.unstash(None, NOW),
+        Err(WorkspaceError::RevisionNotFound(_))
+    ));
+    ws.undo(1)?;
+    assert_eq!(ws.list_stashes()?.len(), 1);
+    assert_eq!(read(&ws, "a")?, "stashed\n");
+    Ok(())
+}
+
+#[test]
+fn a_dropped_stash_can_be_brought_back() -> TestResult {
+    let (_dir, mut ws) = new_workspace()?;
+    write(&ws, "a", "1\n")?;
+    commit(&mut ws, "one")?;
+    for text in ["first\n", "second\n"] {
+        write(&ws, "a", text)?;
+        ws.stash(text.trim(), 1, false)?;
+    }
+    let messages = |ws: &Workspace| -> TestResult<Vec<String>> {
+        Ok(ws.list_stashes()?.into_iter().map(|s| s.message).collect())
+    };
+    assert_eq!(messages(&ws)?, ["first", "second"]);
+    ws.drop_stash("1", 1, true)?;
+    assert_eq!(messages(&ws)?, ["first", "second"]);
+    ws.drop_stash("1", 1, false)?;
+    assert_eq!(messages(&ws)?, ["second"]);
+    assert!(matches!(
+        ws.drop_stash("1", 1, false),
+        Err(WorkspaceError::RevisionNotFound(_))
+    ));
+    ws.undo(1)?;
+    assert_eq!(messages(&ws)?, ["first", "second"]);
+    ws.unstash(Some("1"), NOW)?;
+    assert_eq!(read(&ws, "a")?, "first\n");
+    assert_eq!(messages(&ws)?, ["second"]);
+    write(&ws, "a", "third\n")?;
+    assert_eq!(ws.stash("third", 1, false)?.name, "000003");
+    Ok(())
+}
+
+#[test]
+fn a_revert_that_clashes_can_be_settled_or_given_up() -> TestResult {
+    let (_dir, mut ws) = new_workspace()?;
+    write(&ws, "a", "1\n")?;
+    commit(&mut ws, "one")?;
+    write(&ws, "a", "2\n")?;
+    write(&ws, "b", "b\n")?;
+    let two = commit(&mut ws, "two")?;
+    write(&ws, "a", "3\n")?;
+    let three = commit(&mut ws, "three")?;
+    let before = on_disk(ws.root())?;
+
+    assert_eq!(ws.revert(&two, NOW)?.result, IntegrationResult::Conflicted);
+    ws.abort_operation(1, false)?;
+    assert_eq!(on_disk(ws.root())?, before);
+    assert_eq!(ws.require_head()?.to_hex(), three);
+
+    ws.revert(&two, NOW)?;
+    assert_eq!(ws.status()?.unresolved, vec![path("a")?]);
+    ws.resolve(&path("a")?, Resolution::Mine, 1, false)?;
+    ws.continue_operation(None, NOW)?;
+    assert_eq!(on_disk(ws.root())?, Files::from([("a".to_string(), b"3\n".to_vec())]));
+    let head = ws.cas().get_changeset(&ws.require_head()?)?;
+    assert_eq!(head.parents.iter().map(|p| p.to_hex()).collect::<Vec<_>>(), [three]);
+    assert_eq!(head.message, format!("revert \"two\"\n\nThis undoes changeset {two}."));
+    assert!(ws.status()?.is_clean());
+    Ok(())
+}
+
+#[test]
+fn a_short_name_that_fits_two_changes_is_never_guessed() -> TestResult {
+    let (_dir, mut ws) = new_workspace()?;
+    write(&ws, "a", "1\n")?;
+    let id = commit(&mut ws, "one")?;
+    let mut change = ws.cas().get_changeset(&id.parse()?)?;
+    change.signature = None;
+    let mut seen = BTreeMap::new();
+    let short = loop {
+        change.timestamp_ns += 1;
+        let short = change.changeset_id().to_hex()[..6].to_string();
+        if let Some(earlier) = seen.insert(short.clone(), change.timestamp_ns) {
+            ws.cas().put_changeset(&change)?;
+            change.timestamp_ns = earlier;
+            ws.cas().put_changeset(&change)?;
+            break short;
+        }
+    };
+    let Err(WorkspaceError::AmbiguousRevision(name, fits)) = ws.resolve_revision(&short) else {
+        return Err("a short name that fits two changes was accepted".into());
+    };
+    assert_eq!((name, fits.len()), (short, 2));
+    assert_eq!(ws.resolve_revision(&fits[0].to_hex())?, fits[0]);
+    assert!(ws.resolve_revision(&id[..5]).is_err());
+    Ok(())
+}
+
+#[test]
 fn old_objects_nobody_can_reach_are_cleaned_up() -> TestResult {
+
     let noise = |seed: u64| -> String {
         let mut state = seed;
         let mut next = || {

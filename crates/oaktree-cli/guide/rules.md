@@ -16,6 +16,8 @@ oak repo get
 - Nobody's approval counts for changes they wrote part of, or that their own agent made. Someone else
   has to approve, so a team of two can't land a branch both worked on while an approval is needed.
   `oak review get` says for each approval whether it counts.
+- Changes with a private key, an access token or a token of this server are refused. `--example-secrets`
+  names the paths where made-up keys are fine, such as test data.
 - `none` empties a list: `--required-checks none`.
 - With a rule that needs approval, `oak land` is refused: use `oak propose`, and land the review.
 

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use oaktree_core::{FileMutation, RepoPath};
 use oaktree_crypto::ObjectId;
-use oaktree_derive::TreeStager;
+use oaktree_derive::{FileEntry, TreeStager};
 use oaktree_merge::{
     BisectStep, ConflictedEntry, MergeOutcome, PathConflict, RebaseStackOutcome, Signer,
     TextMergeOptions, TextMergeResult, ThreeWayMerger, bisect_step, has_conflict_markers,
@@ -208,8 +208,12 @@ impl Workspace {
             origin_head: origin.head,
             origin_detached: origin.detached,
             conflicts: halt.conflicts,
+            touched: mutations
+                .into_keys()
+                .chain(unresolved.iter().cloned())
+                .chain(halt.entries.iter().map(|entry| entry.path.clone()))
+                .collect(),
             entries: halt.entries,
-            touched: mutations.into_keys().chain(unresolved.iter().cloned()).collect(),
             unresolved,
         });
         self.execute(OperationDraft {
@@ -621,9 +625,10 @@ impl Workspace {
         dry_run: bool,
     ) -> Result<Vec<RepoPath>, WorkspaceError> {
         let mut pending = self.require_pending()?;
-        let Some(entry) = pending.entries.iter().find(|e| &e.path == path).cloned() else {
+        let Some(conflict) = pending.conflicts.iter().find(|c| c.path() == path).cloned() else {
             return Err(WorkspaceError::PathNotFound(path.clone()));
         };
+        let entries = pending.entries.clone();
         pending.unresolved.remove(path);
         let swapped = brings_in_mine(&pending.command);
         let left: Vec<RepoPath> = pending.unresolved.iter().cloned().collect();
@@ -631,11 +636,9 @@ impl Workspace {
             pending: Some(pending),
             ..self.state().clone()
         };
-        let chosen = match resolution {
-            Resolution::Mine if swapped => entry.theirs,
-            Resolution::Mine => entry.ours,
-            Resolution::Theirs if swapped => entry.ours,
-            Resolution::Theirs => entry.theirs,
+        let takes_ours = match resolution {
+            Resolution::Mine => !swapped,
+            Resolution::Theirs => swapped,
             Resolution::Working => {
                 let full = self.root().join(path.as_str());
                 if full.is_file() {
@@ -657,9 +660,17 @@ impl Workspace {
                 return Ok(left);
             }
         };
+        let is_whole_place = matches!(conflict, PathConflict::FileDirectoryCollision { .. });
+        let chosen: BTreeMap<RepoPath, Option<FileEntry>> = entries
+            .into_iter()
+            .filter(|entry| {
+                entry.path == *path || (is_whole_place && entry.path.matches_prefix(path))
+            })
+            .map(|entry| (entry.path, if takes_ours { entry.ours } else { entry.theirs }))
+            .collect();
         self.restore_entries(
             &format!("resolve {path}"),
-            &BTreeMap::from([(path.clone(), chosen)]),
+            &chosen,
             state,
             timestamp_ns,
             dry_run,
