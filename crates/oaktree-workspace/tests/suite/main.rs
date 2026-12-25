@@ -1,5 +1,3 @@
-mod remote;
-
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;

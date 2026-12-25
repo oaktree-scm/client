@@ -25,7 +25,4 @@ globset = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
-oaktree-merge = { path = "../oaktree-merge" }
 proptest = { workspace = true }
-oaktree-testing = { path = "../oaktree-testing" }
-tokio = { workspace = true }
