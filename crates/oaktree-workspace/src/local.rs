@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::sync::Arc;
 use oaktree_core::{Changeset, Contribution, FileMutation, RepoPath};
 use oaktree_crypto::{HybridKeypair, ObjectId};
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::state::{Checkpoint, HydrationMode, RefEdit, WorkspaceState, branch_ref, tag_ref};
 use crate::transition::Changes;
 use crate::workspace::{OperationDraft, Workspace};
-use crate::worktree::{DirCache, OnDisk, read_content};
+use crate::worktree::{LARGEST_HELD, DirCache, OnDisk, read_content};
 use crate::{IoContext, WorkspaceError};
 
 const MAX_BUFFERED_UPLOAD: usize = 64 * 1024 * 1024;
@@ -126,15 +127,20 @@ impl Workspace {
             let mut entry = observed;
             if store && !self.cas().has_whole_blob(&observed.blob_id)? {
                 let full = self.root().join(path.as_str());
-                let bytes = read_content(&full, observed.mode).at(&full)?;
-                let (blob_id, objects) = self.cas().encode_blob(&bytes);
+                let (blob_id, size) = if observed.size > LARGEST_HELD {
+                    self.cas().put_blob_from(&mut File::open(&full).at(&full)?)?
+                } else {
+                    let bytes = read_content(&full, observed.mode).at(&full)?;
+                    let (blob_id, objects) = self.cas().encode_blob(&bytes);
+                    buffered_bytes += bytes.len();
+                    buffered.extend(objects);
+                    (blob_id, bytes.len() as u64)
+                };
                 entry = FileEntry {
                     blob_id,
                     mode: observed.mode,
-                    size: bytes.len() as u64,
+                    size,
                 };
-                buffered_bytes += bytes.len();
-                buffered.extend(objects);
                 if buffered_bytes >= MAX_BUFFERED_UPLOAD {
                     self.cas().put_batch(&std::mem::take(&mut buffered))?;
                     buffered_bytes = 0;
@@ -540,7 +546,7 @@ impl Workspace {
             let on_disk = match cache.observe(self.root(), path, self.cas().config().chunker)? {
                 OnDisk::File { entry, .. } => Some(entry),
                 OnDisk::Missing | OnDisk::BehindFile(_) | OnDisk::Directory => None,
-                OnDisk::Unsupported => {
+                OnDisk::Unsupported | OnDisk::TooLarge => {
                     return Err(WorkspaceError::LocalChanges(vec![path.clone()]));
                 }
             };

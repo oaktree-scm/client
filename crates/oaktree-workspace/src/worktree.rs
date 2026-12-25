@@ -3,7 +3,10 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use oaktree_core::{ChunkerParams, FastCdcChunker, FileMode, RepoPath, validate_safe_symlink_target};
+use oaktree_core::{
+    ChunkerParams, FastCdcChunker, FileMode, LARGEST_FILE_BYTES, RepoPath,
+    validate_safe_symlink_target,
+};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{DirEntry, FileEntry, TreeStager, View};
 use oaktree_mount::FileStamp;
@@ -13,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::ignore_rules::IgnoreRules;
 use crate::{IoContext, WorkspaceError};
 
+pub const LARGEST_HELD: u64 = 8 << 20;
 const TIMESTAMP_GRANULARITY_NS: i128 = 20_000_000;
 
 fn now_ns() -> i128 {
@@ -48,6 +52,7 @@ pub enum OnDisk {
     Directory,
     BehindFile(RepoPath),
     Unsupported,
+    TooLarge,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -121,15 +126,23 @@ impl DirCache {
         let Some(stamp) = FileStamp::of(&meta) else {
             return Ok(OnDisk::Unsupported);
         };
+        if stamp.size > LARGEST_FILE_BYTES {
+            return Ok(OnDisk::TooLarge);
+        }
         let blob_id = match self.entries.get(path).filter(|c| c.proves(&stamp)) {
             Some(cached) => cached.blob_id,
             None => {
-                let bytes = match read_content(&full, stamp.mode) {
-                    Ok(bytes) => bytes,
+                let chunker = FastCdcChunker::new(params);
+                let found = if stamp.size > LARGEST_HELD {
+                    fs::File::open(&full).and_then(|mut file| chunker.scan(&mut file, |_| Ok(())))
+                } else {
+                    read_content(&full, stamp.mode).map(|bytes| chunker.scan_slices(&bytes))
+                };
+                match found {
+                    Ok((blob_id, _)) => blob_id,
                     Err(e) if is_absent(&e) => return Ok(OnDisk::Missing),
                     Err(e) => return Err(e).at(&full),
-                };
-                FastCdcChunker::new(params).scan_slices(&bytes).0
+                }
             }
         };
         Ok(OnDisk::File {
@@ -166,8 +179,13 @@ impl DirCache {
             nested: walk.nested,
         };
         for (path, state) in observed {
-            let OnDisk::File { entry, stamp } = state else {
-                continue;
+            let (entry, stamp) = match state {
+                OnDisk::File { entry, stamp } => (entry, stamp),
+                OnDisk::TooLarge => {
+                    tree.untrackable.push(path.to_string());
+                    continue;
+                }
+                _ => continue,
             };
             if !self.entries.get(&path).is_some_and(|c| c.proves(&stamp)) {
                 self.record(path.clone(), stamp, entry.blob_id);

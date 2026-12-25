@@ -524,8 +524,55 @@ fn a_revert_that_clashes_can_be_settled_or_given_up() -> TestResult {
     Ok(())
 }
 
+fn long_file(at: &Path, size: u64) -> TestResult {
+    use std::os::unix::fs::FileExt;
+    let file = fs::File::create(at)?;
+    file.set_len(size)?;
+    for place in [0, size / 2, size - 8] {
+        file.write_all_at(&place.to_le_bytes(), place)?;
+    }
+    Ok(())
+}
+
+fn is_long_file(at: &Path, size: u64) -> TestResult<bool> {
+    use std::os::unix::fs::FileExt;
+    let file = fs::File::open(at)?;
+    let mut found = file.metadata()?.len() == size;
+    for place in [0, size / 2, size - 8] {
+        let mut bytes = [0; 8];
+        file.read_exact_at(&mut bytes, place)?;
+        found &= u64::from_le_bytes(bytes) == place;
+    }
+    Ok(found)
+}
+
+#[test]
+fn a_very_large_file_comes_back_whole_and_one_too_large_is_refused_at_once() -> TestResult {
+    let (_dir, mut ws) = new_workspace()?;
+    write(&ws, "a", "a\n")?;
+    commit(&mut ws, "one")?;
+    ws.switch("side", true, 1, false)?;
+    let size = (1 << 30) + (100 << 20) + 9;
+    let (large, too_large) = (ws.root().join("large"), ws.root().join("too-large"));
+    long_file(&large, size)?;
+    commit(&mut ws, "large")?;
+    ws.switch("main", false, 1, false)?;
+    assert!(!large.exists());
+    ws.switch("side", false, 1, false)?;
+    assert!(is_long_file(&large, size)?);
+    assert!(ws.status()?.is_clean());
+
+    fs::File::create(&too_large)?.set_len(oaktree_core::LARGEST_FILE_BYTES + 1)?;
+    let Err(WorkspaceError::Untrackable(paths)) = ws.commit(CommitOptions::new("x", 1)) else {
+        return Err("a file that could never be read again was accepted".into());
+    };
+    assert_eq!(paths, ["too-large"]);
+    Ok(())
+}
+
 #[test]
 fn a_short_name_that_fits_two_changes_is_never_guessed() -> TestResult {
+
     let (_dir, mut ws) = new_workspace()?;
     write(&ws, "a", "1\n")?;
     let id = commit(&mut ws, "one")?;

@@ -157,23 +157,25 @@ impl Workspace {
             theirs_is_mine: brings_in_mine(&halt.command),
             ..TextMergeOptions::default()
         };
+        let is_text = |path: &RepoPath| {
+            halt.conflicts
+                .iter()
+                .any(|c| c.path() == path && matches!(c, PathConflict::ContentConflict { .. }))
+        };
         for entry in &halt.entries {
             let rendered = match (&entry.ours, &entry.theirs) {
-                (Some(ours), Some(theirs)) if ours.mode == theirs.mode => {
+                (Some(ours), Some(theirs)) if ours.mode == theirs.mode && is_text(&entry.path) => {
                     let base = match &entry.base {
                         Some(base) => stager.blob_bytes(&base.blob_id)?,
                         None => Vec::new(),
                     };
                     let ours_bytes = stager.blob_bytes(&ours.blob_id)?;
                     let theirs_bytes = stager.blob_bytes(&theirs.blob_id)?;
-                    let text = halt.conflicts.iter().any(|c| {
-                        c.path() == &entry.path && matches!(c, PathConflict::ContentConflict { .. })
-                    });
                     match merge_text_three_way_opts(&base, &ours_bytes, &theirs_bytes, marking) {
                         TextMergeResult::Conflicted {
                             rendered_with_markers,
                             ..
-                        } if text => {
+                        } => {
                             let size = rendered_with_markers.len() as u64;
                             Some(FileMutation::Upsert {
                                 blob_id: stager.stage_blob(rendered_with_markers),

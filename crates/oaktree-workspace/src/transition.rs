@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Permissions};
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use oaktree_core::{FileMode, RepoPath, validate_safe_symlink_target};
@@ -102,7 +101,7 @@ impl<'a> Transition<'a> {
                         plan.blocked.extend(staying);
                     }
                 }
-                OnDisk::Unsupported => {
+                OnDisk::Unsupported | OnDisk::TooLarge => {
                     plan.blocked.insert(path.clone());
                 }
             }
@@ -229,13 +228,12 @@ pub fn stage(
     staged: &Path,
     sync: bool,
 ) -> Result<(), WorkspaceError> {
-    let bytes = cas.get_blob_bytes(&entry.blob_id)?;
     if entry.mode == FileMode::Symlink {
-        let target = validate_safe_symlink_target(path, &bytes)?;
+        let target = validate_safe_symlink_target(path, &cas.get_blob_bytes(&entry.blob_id)?)?;
         return std::os::unix::fs::symlink(target, staged).at(staged);
     }
     let mut file = File::create_new(staged).at(staged)?;
-    file.write_all(&bytes).at(staged)?;
+    cas.copy_blob(&entry.blob_id, &mut file)?;
     let bits = if entry.mode == FileMode::Executable { 0o755 } else { 0o644 };
     file.set_permissions(Permissions::from_mode(bits)).at(staged)?;
     if sync {

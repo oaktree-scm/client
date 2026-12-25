@@ -2,11 +2,14 @@ use crate::error::{At, CliError, Done};
 use crate::output::Report;
 use crate::session::Session;
 use oaktree_client::{Call, ClientError, Options, Payload, Reply, read_json};
-use oaktree_core::ChunkerParams;
-use oaktree_storage::{RawCasWireFrame, encode_blob};
+use oaktree_core::{BlobDescriptor, ChunkSlice, ChunkerParams, FastCdcChunker};
+use oaktree_crypto::ObjectId;
+use oaktree_storage::{ObjectKind, RawCasWireFrame};
 use serde_json::{Value, json};
-use std::fs;
-use std::io::Write;
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use url::form_urlencoded::byte_serialize;
 
@@ -14,6 +17,62 @@ const ARCHIVE_TYPE: &str = "application/x-oak-archive";
 
 fn escaped(text: &str) -> String {
     byte_serialize(text.as_bytes()).collect::<String>().replace('+', "%20")
+}
+
+struct Parts {
+    file: File,
+    blob: ObjectId,
+    descriptor: BlobDescriptor,
+}
+
+impl Parts {
+    fn of(mut file: File) -> io::Result<Self> {
+        let (blob, descriptor) = FastCdcChunker::new(ChunkerParams::default())
+            .scan(&mut file, |_| Ok::<_, io::Error>(()))?;
+        Ok(Self {
+            file,
+            blob,
+            descriptor,
+        })
+    }
+
+    fn slices(&self) -> Vec<ChunkSlice> {
+        match &self.descriptor {
+            BlobDescriptor::Inline { chunk_id, size } => vec![ChunkSlice {
+                chunk_id: *chunk_id,
+                offset: 0,
+                len: *size as u32,
+            }],
+            BlobDescriptor::Chunked { chunks, .. } => chunks.clone(),
+        }
+    }
+
+    fn ids(&self) -> Vec<ObjectId> {
+        self.descriptor.chunk_ids().into_iter().chain([self.blob]).collect()
+    }
+
+    fn frames(
+        &self,
+        wanted: HashSet<ObjectId>,
+    ) -> impl Iterator<Item = Result<RawCasWireFrame, ClientError>> {
+        let mut left = wanted;
+        let has_all = !left.remove(&self.blob);
+        let whole = (!has_all).then(|| {
+            Ok(RawCasWireFrame::plain(ObjectKind::BlobDescriptor, self.descriptor.encode_canonical()))
+        });
+        let slices = self.slices().into_iter().filter(move |slice| left.remove(&slice.chunk_id));
+        let read = |slice: ChunkSlice| {
+            let mut bytes = vec![0; slice.len as usize];
+            let read = self.file.read_exact_at(&mut bytes, slice.offset);
+            let frame = RawCasWireFrame::plain(ObjectKind::Chunk, bytes);
+            match read {
+                Ok(()) if frame.id == slice.chunk_id => Ok(frame),
+                Ok(()) => Err(ClientError::BadInput("the file changed while it was sent".to_string())),
+                Err(error) => Err(ClientError::BadInput(format!("could not read the file: {error}"))),
+            }
+        };
+        slices.map(read).chain(whole)
+    }
 }
 
 pub fn upload(
@@ -26,20 +85,17 @@ pub fn upload(
     let (org, repo) = session.repo_place()?;
     let client = session.signed_in(&session.default_server()?)?;
     let full = session.dir()?.join(file);
-    let bytes = fs::read(&full).at(&full)?;
+    let parts = File::open(&full).and_then(Parts::of).at(&full)?;
     let name = match name.or_else(|| Some(full.file_name()?.to_str()?.to_string())) {
         Some(name) => name,
         None => return crate::error::usage("give the file a name with --name"),
     };
-    let (blob, parts) = encode_blob(ChunkerParams::default(), &bytes);
-    let frames: Vec<RawCasWireFrame> =
-        parts.into_iter().map(|(kind, payload)| RawCasWireFrame::plain(kind, payload)).collect();
     let input = json!({
         "org": org,
         "repo": repo,
         "tag": tag,
         "name": name,
-        "from": { "blob": blob },
+        "from": { "blob": parts.blob },
         "content_type": content_type,
     });
     let options = Options {
@@ -47,15 +103,14 @@ pub fn upload(
     };
     let added = session.wait(async {
         if !options.dry_run {
-            let ids: Vec<_> = frames.iter().map(|frame| frame.id).collect();
-            let missing = client.missing_objects(&org, &repo, &ids).await?;
-            let wanted = frames.into_iter().filter(|frame| missing.contains(&frame.id));
-            client.upload_objects(&org, &repo, wanted.map(Ok)).await?;
+            let missing = client.missing_objects(&org, &repo, &parts.ids()).await?;
+            let missing = missing.into_iter().collect();
+            client.upload_objects(&org, &repo, parts.frames(missing)).await?;
             return client.call("release.add_asset", input, &options).await;
         }
         client.call("release.get", json!({ "org": org, "repo": repo, "tag": tag }), &options).await
     })?;
-    let text = format!("added {name} ({} bytes) to {tag}", bytes.len());
+    let text = format!("added {name} ({} bytes) to {tag}", parts.descriptor.total_size());
     Ok(Report::new(&added, text)?.then(format!("oak release publish {tag}")))
 }
 
