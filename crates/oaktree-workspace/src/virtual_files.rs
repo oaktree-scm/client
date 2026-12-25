@@ -1,7 +1,7 @@
 use crate::state::{Checkpoint, HydrationMode, RefEdit, WorkspaceConfig, WorkspaceState};
 use crate::transition::{Change, stage};
 use crate::workspace::{WorkingChanges, Workspace};
-use crate::worktree::{DirCache, OnDisk, Tracked, WorkingTree};
+use crate::worktree::{DirCache, OnDisk, Tracked, WorkingTree, now_ns};
 use crate::{IoContext, WorkspaceError};
 use oaktree_core::{ChunkerParams, RepoPath};
 use oaktree_crypto::ObjectId;
@@ -120,7 +120,7 @@ impl Planner<'_> {
         let (from, to) = (self.before.file(&path)?, self.after.file(&path)?);
         let in_the_way = to.is_none() && self.something_lands_below(&path)?;
         match self.cache.observe(&self.own, &path, self.params)? {
-            OnDisk::File { entry, stamp } => {
+            OnDisk::File { entry, stamp, .. } => {
                 if Some(entry) == to {
                     if self.can_be_below(&path, &entry)? {
                         self.plan.sets.push(Set {
@@ -461,6 +461,10 @@ impl VirtualFiles {
         if !sync_each {
             sync_all_within(scratch)?;
         }
+        let drafts: Vec<Option<FileStamp>> = (0..plan.stage.len())
+            .map(|index| FileStamp::at(&scratch.join(index.to_string())))
+            .collect();
+        let seen_ns = now_ns();
         let mut sets = plan.sets;
         for set in &mut sets {
             if let Becomes::Moved(staged) = &mut set.becomes {
@@ -475,11 +479,9 @@ impl VirtualFiles {
         let mut preserved = plan.blocked;
         preserved.extend(self.mounted(oaktree_mount::take_step(&self.dir, step))?);
         let own = own_files(&self.dir);
-        for (path, file) in plan.stage {
-            if !preserved.contains(&path)
-                && let Some(stamp) = FileStamp::at(&own.join(path.as_str()))
-            {
-                cache.record(path, stamp, file.blob_id);
+        for ((path, file), draft) in plan.stage.into_iter().zip(drafts) {
+            if !preserved.contains(&path) {
+                cache.record_placed(&path, &own.join(path.as_str()), draft, seen_ns, file.blob_id);
             }
         }
         Ok(preserved.into_iter().collect())

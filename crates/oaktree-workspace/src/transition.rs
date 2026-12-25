@@ -8,7 +8,7 @@ use oaktree_derive::FileEntry;
 use oaktree_mount::FileStamp;
 use oaktree_storage::{SYNC_EACH_BELOW, SegmentCas, sync_all_within, sync_dirs};
 use rayon::prelude::*;
-use crate::worktree::{DirCache, OnDisk};
+use crate::worktree::{DirCache, OnDisk, now_ns};
 use crate::{IoContext, WorkspaceError};
 
 const MAX_BATCH_FILES: usize = 1024;
@@ -28,11 +28,13 @@ struct FileWrite<'a> {
     expected: Option<FileStamp>,
 }
 
+type Settled = (FileEntry, FileStamp, i128);
+
 #[derive(Default)]
 struct Plan<'a> {
     deletes: Vec<(&'a RepoPath, FileStamp)>,
     writes: Vec<FileWrite<'a>>,
-    settled: Vec<(&'a RepoPath, Option<(FileEntry, FileStamp)>)>,
+    settled: Vec<(&'a RepoPath, Option<Settled>)>,
     blocked: BTreeSet<RepoPath>,
 }
 
@@ -69,9 +71,9 @@ impl<'a> Transition<'a> {
                         plan.blocked.insert(path.clone());
                     }
                 },
-                OnDisk::File { entry, stamp } => {
+                OnDisk::File { entry, stamp, seen_ns } => {
                     if Some(entry) == change.to {
-                        plan.settled.push((path, Some((entry, stamp))));
+                        plan.settled.push((path, Some((entry, stamp, seen_ns))));
                     } else if Some(entry) != change.from {
                         plan.blocked.insert(path.clone());
                     } else if change.to.is_some() {
@@ -128,7 +130,9 @@ impl<'a> Transition<'a> {
             let place = self.root.join(path.as_str());
             touched_directories.extend(place.parent().map(Path::to_path_buf));
             match state {
-                Some((entry, stamp)) => cache.record(path.clone(), stamp, entry.blob_id),
+                Some((entry, stamp, seen_ns)) => {
+                    cache.record(path.clone(), stamp, seen_ns, entry.blob_id);
+                }
                 None => cache.forget(path),
             }
         }
@@ -183,11 +187,10 @@ impl<'a> Transition<'a> {
                 fs::remove_file(&staged).at(&staged)?;
                 continue;
             }
+            let (before, seen_ns) = (FileStamp::at(&staged), now_ns());
             fs::rename(&staged, &full).at(&full)?;
             touched_directories.insert(parent.to_path_buf());
-            if let Some(stamp) = FileStamp::at(&full) {
-                cache.record(write.path.clone(), stamp, write.entry.blob_id);
-            }
+            cache.record_placed(write.path, &full, before, seen_ns, write.entry.blob_id);
         }
         Ok(())
     }

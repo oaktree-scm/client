@@ -19,7 +19,7 @@ use crate::{IoContext, WorkspaceError};
 pub const LARGEST_HELD: u64 = 8 << 20;
 const TIMESTAMP_GRANULARITY_NS: i128 = 20_000_000;
 
-fn now_ns() -> i128 {
+pub fn now_ns() -> i128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i128)
@@ -48,7 +48,11 @@ pub struct DirCache {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnDisk {
     Missing,
-    File { entry: FileEntry, stamp: FileStamp },
+    File {
+        entry: FileEntry,
+        stamp: FileStamp,
+        seen_ns: i128,
+    },
     Directory,
     BehindFile(RepoPath),
     Unsupported,
@@ -89,16 +93,32 @@ impl DirCache {
         Ok(())
     }
 
-    pub fn record(&mut self, path: RepoPath, stamp: FileStamp, blob_id: ObjectId) {
+    pub fn record(&mut self, path: RepoPath, stamp: FileStamp, seen_ns: i128, blob_id: ObjectId) {
         self.changed = true;
         self.entries.insert(
             path,
             CachedFile {
                 stamp,
-                recorded_ns: now_ns(),
+                recorded_ns: seen_ns,
                 blob_id,
             },
         );
+    }
+
+    pub fn record_placed(
+        &mut self,
+        path: &RepoPath,
+        full: &Path,
+        before: Option<FileStamp>,
+        seen_ns: i128,
+        blob_id: ObjectId,
+    ) {
+        match (before, FileStamp::at(full)) {
+            (Some(before), Some(stamp)) if stamp.is_only_renamed(&before) => {
+                self.record(path.clone(), stamp, seen_ns, blob_id);
+            }
+            _ => self.forget(path),
+        }
     }
 
     pub fn forget(&mut self, path: &RepoPath) {
@@ -115,6 +135,7 @@ impl DirCache {
             return Ok(OnDisk::BehindFile(parent));
         }
         let full = root.join(path.as_str());
+        let seen_ns = now_ns();
         let meta = match fs::symlink_metadata(&full) {
             Ok(meta) => meta,
             Err(e) if is_absent(&e) => return Ok(OnDisk::Missing),
@@ -152,6 +173,7 @@ impl DirCache {
                 size: stamp.size,
             },
             stamp,
+            seen_ns,
         })
     }
 
@@ -179,8 +201,8 @@ impl DirCache {
             nested: walk.nested,
         };
         for (path, state) in observed {
-            let (entry, stamp) = match state {
-                OnDisk::File { entry, stamp } => (entry, stamp),
+            let (entry, stamp, seen_ns) = match state {
+                OnDisk::File { entry, stamp, seen_ns } => (entry, stamp, seen_ns),
                 OnDisk::TooLarge => {
                     tree.untrackable.push(path.to_string());
                     continue;
@@ -188,7 +210,7 @@ impl DirCache {
                 _ => continue,
             };
             if !self.entries.get(&path).is_some_and(|c| c.proves(&stamp)) {
-                self.record(path.clone(), stamp, entry.blob_id);
+                self.record(path.clone(), stamp, seen_ns, entry.blob_id);
             }
             tree.files.insert(path, entry);
         }
