@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::sync::Arc;
-use oaktree_core::{Changeset, Contribution, FileMutation, RepoPath};
+use oaktree_core::{Changeset, Contribution, FileMutation, ObjectKind, RepoPath};
 use oaktree_crypto::{HybridKeypair, ObjectId};
 use oaktree_merge::Signer;
 use oaktree_derive::{FileEntry, TreeStager};
-use oaktree_storage::ObjectKind;
 use serde::{Deserialize, Serialize};
 use crate::state::{Checkpoint, HydrationMode, RefEdit, WorkspaceState, branch_ref, tag_ref};
 use crate::transition::Changes;

@@ -2,9 +2,10 @@ use crate::error::{At, CliError, Done};
 use crate::output::Report;
 use crate::session::Session;
 use oaktree_client::{Call, ClientError, Options, Payload, Reply, read_json};
-use oaktree_core::{BlobDescriptor, ChunkSlice, ChunkerParams, FastCdcChunker};
+use oaktree_core::{
+    BlobDescriptor, ChunkSlice, ChunkerParams, FastCdcChunker, ObjectKind, RawCasWireFrame,
+};
 use oaktree_crypto::ObjectId;
-use oaktree_storage::{ObjectKind, RawCasWireFrame};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs::File;

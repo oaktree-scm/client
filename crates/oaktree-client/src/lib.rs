@@ -13,12 +13,12 @@ use oaktree_api::proof::{DpopProof, ProofKey, ProofKeyRequest};
 use oaktree_api::registry;
 use oaktree_api::runners::RUNNER_SIGN_IN;
 use oaktree_api::tokens::{IssuedToken, TokenClaims};
+use oaktree_core::RawCasWireFrame;
 use oaktree_crypto::{HybridKemKeypair, HybridKeypair, ObjectId, SealedEnvelope, TrustedRoots};
 use oaktree_protocol::{
     DRY_RUN, ErrorBody, Failure, FetchRequest, IDEMPOTENCY_KEY, PACK_TYPE, PROOF, PackReader,
     begin_pack, end_pack, write_frame,
 };
-use oaktree_storage::RawCasWireFrame;
 use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};

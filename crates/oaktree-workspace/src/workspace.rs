@@ -3,11 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use oaktree_client::remote::Remote;
-use oaktree_core::{Changeset, DiffHunk, RepoPath, unified_hunks};
+use oaktree_core::{BlameArtifact, Changeset, CodeSearchHit, DiffHunk, RepoPath, unified_hunks};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{
-    BlameArtifact, CodeSearchHit, DerivationEngine, FileEntry, TreeDiffChange, TreeManifestEngine,
-    TreeStager, View,
+    DerivationEngine, FileEntry, TreeDiffChange, TreeManifestEngine, TreeStager, View,
 };
 use oaktree_storage::{
     IntegrityReport, MvccCatalog, RefCasRequest, SegmentCas, SegmentCasConfig, StorageError,

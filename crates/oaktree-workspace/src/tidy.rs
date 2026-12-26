@@ -1,9 +1,10 @@
 use crate::WorkspaceError;
 use crate::state::{Checkpoint, PendingAction, WorkspaceState};
 use crate::workspace::{Workspace, read_json, write_json};
+use oaktree_core::ObjectKind;
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{DerivationEngine, DirEntry, TreeManifestEngine};
-use oaktree_storage::{Collected, DERIVED, ObjectKind, derived_subject, parse_object_id};
+use oaktree_storage::{Collected, DERIVED, derived_subject, parse_object_id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Duration;

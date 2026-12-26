@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use oaktree_core::{FileMutation, RepoPath};
+use oaktree_core::{FileMutation, PathConflict, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{FileEntry, TreeStager};
 use oaktree_merge::{
-    BisectStep, ConflictedEntry, MergeOutcome, PathConflict, RebaseStackOutcome, Signer,
-    TextMergeOptions, TextMergeResult, ThreeWayMerger, bisect_step, has_conflict_markers,
-    merge_text_three_way_opts, rebase_changeset_stack,
+    BisectStep, ConflictedEntry, MergeOutcome, RebaseStackOutcome, Signer, TextMergeOptions,
+    TextMergeResult, ThreeWayMerger, bisect_step, has_conflict_markers, merge_text_three_way_opts,
+    rebase_changeset_stack,
 };
 use serde::{Deserialize, Serialize};
 use crate::local::{NewChange, upsert};

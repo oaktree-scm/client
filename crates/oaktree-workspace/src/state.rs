@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
-use oaktree_core::RepoPath;
+use oaktree_core::{PathConflict, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::View;
-use oaktree_merge::{ConflictedEntry, PathConflict};
+use oaktree_merge::ConflictedEntry;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

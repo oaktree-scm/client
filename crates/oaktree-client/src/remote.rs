@@ -1,10 +1,10 @@
 use crate::{Client, ClientError, Options};
 use oaktree_api::history::History;
-use oaktree_core::RepoPath;
+use oaktree_core::{ObjectKind, RawCasWireFrame, RepoPath};
 use oaktree_crypto::ObjectId;
 use oaktree_derive::{DirEntry, DirectoryNode};
 use oaktree_protocol::{FetchRequest, LARGEST_FETCH, WantedObject};
-use oaktree_storage::{ObjectKind, ObjectSource, Past, RawCasWireFrame, SegmentCas, StorageError};
+use oaktree_storage::{ObjectSource, Past, SegmentCas, StorageError};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
