@@ -15,7 +15,7 @@ cargo build --release
 target/release/oak guide
 ```
 
-`oak guide` explains the daily work, and `oak commands <words>` finds a command by what it does. To get all programs at once, see [proof](https://github.com/oaktree-scm/proof).
+`oak guide` explains the daily work, and `oak commands <words>` finds a command by what it does. There are no hooks on your own machine: checks run in pipelines, before or right after landing. To get all programs at once, see [proof](https://github.com/oaktree-scm/proof).
 
 Tests that need only the disk are here. Those of the whole command against a real server are in [proof](https://github.com/oaktree-scm/proof), and those of a workspace against one are in [server](https://github.com/oaktree-scm/server).
 
