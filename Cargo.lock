@@ -1404,6 +1404,7 @@ dependencies = [
  "oaktree-mount",
  "oaktree-storage",
  "oaktree-workspace",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

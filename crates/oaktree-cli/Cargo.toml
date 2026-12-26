@@ -23,6 +23,7 @@ oaktree-mount = { workspace = true }
 oaktree-api = { workspace = true }
 oaktree-storage = { workspace = true }
 oaktree-workspace = { path = "../oaktree-workspace" }
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

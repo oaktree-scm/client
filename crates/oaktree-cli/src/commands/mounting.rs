@@ -5,9 +5,10 @@ use oaktree_mount::LiveMount;
 use oaktree_storage::{SegmentCas, SegmentCasConfig};
 use oaktree_workspace::virtual_files::VirtualFiles;
 use oaktree_workspace::{RemoteAddress, Workspace, WorkspaceConfig, WorkspaceError};
+use rustix::fs::statvfs;
+use rustix::io::Errno;
 use serde_json::json;
 use std::fs::{self, File};
-use std::io::ErrorKind;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,6 +21,8 @@ const LOOK_EVERY: Duration = Duration::from_millis(20);
 const MOST_KEPT: u64 = 20 << 30;
 const LOG: &str = "log";
 const OBJECTS: &str = "objects";
+const MOUNTS: &str = "/proc/self/mountinfo";
+const OUR_KIND: &[u8] = b"fuse.oak";
 
 fn release(root: &Path, how: &str) -> Done<()> {
     let done = Command::new("fusermount3")
@@ -35,20 +38,43 @@ fn release(root: &Path, how: &str) -> Done<()> {
 }
 
 fn is_dead(root: &Path) -> bool {
-    fs::metadata(root).is_err_and(|error| {
-        matches!(error.kind(), ErrorKind::NotConnected | ErrorKind::ConnectionAborted)
+    matches!(statvfs(root), Err(Errno::NOTCONN | Errno::CONNABORTED))
+}
+
+fn is_ours(mounts: &[u8], root: &Path) -> bool {
+    let mut written = Vec::new();
+    for byte in root.as_os_str().as_encoded_bytes() {
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\\' => written.extend(format!("\\{byte:03o}").bytes()),
+            _ => written.push(*byte),
+        }
+    }
+    let on_top = mounts.split(|byte| *byte == b'\n').rfind(|line| {
+        line.split(|byte| *byte == b' ').nth(4) == Some(written.as_slice())
+    });
+    on_top.is_some_and(|line| {
+        let mut words = line.split(|byte| *byte == b' ').skip_while(|word| *word != b"-");
+        words.nth(1) == Some(OUR_KIND)
     })
 }
 
+fn dead_mount_of_ours(place: &Path) -> Option<PathBuf> {
+    let dead = place.ancestors().filter(|place| is_dead(place)).last()?;
+    let dead = dead.parent()?.canonicalize().ok()?.join(dead.file_name()?);
+    is_ours(&fs::read(MOUNTS).ok()?, &dead).then_some(dead)
+}
+
 fn folder(session: &Session, given: Option<PathBuf>) -> Done<PathBuf> {
-    let Some(given) = given else {
-        return Ok(Workspace::find_root(&session.dir()?)?);
-    };
-    let place = session.dir()?.join(given);
-    if is_dead(&place) {
-        release(&place, "-uz")?;
+    let here = session.dir()?;
+    let place = given.as_ref().map_or_else(|| here.clone(), |given| here.join(given));
+    if let Some(dead) = dead_mount_of_ours(&place) {
+        release(&dead, "-uz")?;
+        return Ok(dead);
     }
-    place.canonicalize().at(&place)
+    match given {
+        Some(_) => place.canonicalize().at(&place),
+        None => Ok(Workspace::find_root(&here)?),
+    }
 }
 
 fn files_of(root: &Path) -> Done<VirtualFiles> {
@@ -63,18 +89,6 @@ fn files_of(root: &Path) -> Done<VirtualFiles> {
             "{} is an ordinary checkout; 'oak clone --virtual' makes one that loads files on demand",
             root.display()
         )),
-    }
-}
-
-fn checkout(session: &Session, given: Option<PathBuf>) -> Done<(PathBuf, VirtualFiles)> {
-    let find = || {
-        let root = folder(session, given.clone())?;
-        let files = files_of(&root)?;
-        Ok((root, files))
-    };
-    match (find(), &given) {
-        (Err(_), Some(place)) if is_dead(&session.dir()?.join(place)) => find(),
-        (found, _) => found,
     }
 }
 
@@ -168,7 +182,8 @@ pub fn prepare(session: &Session, root: &Path, address: &RemoteAddress, author: 
 
 pub fn mount(session: &Session, dir: Option<PathBuf>, foreground: bool) -> Done<Report> {
     session.for_real("mount")?;
-    let (root, files) = checkout(session, dir)?;
+    let root = folder(session, dir)?;
+    let files = files_of(&root)?;
     let result = json!({ "root": root });
     if foreground {
         serve(session, &root, &files)?;
@@ -183,10 +198,29 @@ pub fn mount(session: &Session, dir: Option<PathBuf>, foreground: bool) -> Done<
 
 pub fn unmount(session: &Session, dir: Option<PathBuf>) -> Done<Report> {
     session.for_real("unmount")?;
-    let (root, files) = checkout(session, dir)?;
+    let root = folder(session, dir)?;
+    let files = files_of(&root)?;
     if files.look().is_ok() {
         release(&root, "-u")?;
     }
     let text = format!("{} is no longer mounted; 'oak mount' brings it back", root.display());
     Ok(Report::new(&json!({ "root": root }), text)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_mount_of_oak_itself_counts_as_ours() {
+        let mounts = b"30 1 0:26 / / rw shared:1 - btrfs /dev/root rw\n\
+            90 30 0:57 / /work/my\\040app rw,nosuid shared:7 master:2 - fuse.oak oak rw\n\
+            91 30 0:58 / /work/drive rw,nosuid - fuse.sshfs far:/ rw\n\
+            92 30 0:59 / /work/both rw - fuse.oak oak rw\n\
+            93 92 0:60 / /work/both rw - fuse.sshfs far:/ rw\n";
+        assert!(is_ours(mounts, Path::new("/work/my app")));
+        for other in ["/", "/work", "/work/drive", "/work/both", "/work/my"] {
+            assert!(!is_ours(mounts, Path::new(other)), "{other}");
+        }
+    }
 }
